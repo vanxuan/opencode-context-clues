@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "mode": "enforce",
+  "softCeiling": 150000,
+  "outputReserve": 16384,
+  "safetyTokens": 8192,
+  "keepRecentMessages": 8,
+  "minToolResultTokens": 200,
+  "truncateToolResults": true,
+  "charsPerToken": 4,
+  "fallbackContextWindow": 0,
+  "logLevel": "info",
+  "logFile": "/tmp/context-clues.log"
+}

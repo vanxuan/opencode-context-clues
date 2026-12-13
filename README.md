@@ -1,0 +1,364 @@
+# context-clues
+
+A per-call context governor for OpenCode 2. It measures the outgoing model
+request and truncates old tool results so a long session does not keep sending
+stale, oversized output to the model.
+
+This is the first layer of `context-clues`, not the full RAG yet. Retrieval,
+ephemeral evidence blocks, and durable session state are follow-up work.
+
+## What it does
+
+OpenCode's built-in compaction is a checkpoint: it replaces older conversation
+with a summary when the session approaches the model window. That is useful for
+long-running memory, but it is not a per-call budget. This plugin adds the
+per-call layer.
+
+For every model dispatch it:
+
+1. Resolves the model's usable input window.
+2. Reserves space for the response and a safety margin.
+3. Applies `softCeiling` (or the model-specific `softCeilings` override), so the request is capped well below the model window.
+4. Estimates the fixed system and tool-definition cost.
+5. When over budget, collapses older copies of identical tool calls, then
+   truncates old tool-result values until the request fits.
+6. In `last-resort` mode, also replaces old reasoning and finally caps an
+   oversized protected-tail result; both passes run only after tool-result
+   truncation failed. A still-over request first compacts old committed caps
+   whose excerpt is much larger than `placeholderTokens`.
+7. Optionally caps `event.options.maxTokens`.
+
+It preserves message envelopes and every tool-result `id`/`name`, so tool
+call/result pairing stays valid. It does not remove messages. If the remaining
+context is structurally over budget, it logs one line per episode; compact the
+session at the next task boundary.
+
+`charsPerToken` is a single ratio, while real tokenizers vary by content. Field
+traces at the same setting have run about 10% low on dense code and about 25%
+high on prose- and tool-output-heavy sessions, so treat `softCeiling` as a
+target and size `safetyTokens` for the worst case. The debug line carries
+`fixed`, `messages`, `systemParts`, and `toolCount` to show which side drifted;
+lower `charsPerToken` for code-heavy projects, raise it when a session is
+trimmed well below the provider's reported prompt.
+
+## Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Register the context hook. |
+| `mode` | `"enforce"` | `enforce` mutates the outgoing request; `observe` only measures and logs. |
+| `softCeiling` | `150000` | Soft token ceiling for the whole request. |
+| `softCeilings` | `{}` | Per-model overrides keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `softCeiling`. |
+| `outputReserve` | `16384` | Tokens reserved for the response. |
+| `safetyTokens` | `8192` | Extra room for estimation error and provider overhead. |
+| `keepRecentMessages` | `8` | Newest messages that are never truncated. |
+| `keepRecentTokens` | `0` | Token cap for the protected tail; `0` disables it. The newest message always stays. |
+| `minToolResultTokens` | `200` | Tool results at or below this estimate are left alone. |
+| `placeholderTokens` | `64` | Target size of a truncation stub. The stub keeps the tool name, original size, first path, call id, and a short head excerpt. |
+| `trimReasoning` | `"off"` | `off` or `last-resort`. The latter replaces every eligible old plain reasoning part in one pass, only after tool-result truncation is exhausted and the request is still over budget. One pass keeps the trim frontier at the tail and the cached prefix stable. Signed, encrypted, and redacted reasoning is never touched; provider metadata that only names the reasoning field is preserved. |
+| `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; `0` disables the pass. |
+| `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, and deduplication). |
+| `deduplicate` | `true` | Collapse later copies of an identical call to a pointer at the first output. |
+| `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |
+| `protectedTools` | see below | Tool names or globs whose results are never rewritten. |
+| `protectedFilePatterns` | `[]` | File globs that protect the call which touched them. |
+| `retrievalMode` | `"off"` | `off` or `shadow`. Shadow captures and ranks pruned output but never injects it. |
+| `retrievalMaxChunks` | `300` | Cap on captured retrieval chunks per session; `0` disables capture. |
+| `retrievalMaxBytes` | `1000000` | Approximate byte cap on captured chunks per session. |
+| `retrievalTopK` | `4` | Hits reported by the shadow query. |
+| `retrievalMinScore` | `30` | BM25 floor for a hit; exact path matches bypass it unless the path belongs to the current tool call. |
+| `retrievalExcludeCurrentPaths` | `true` | Do not apply the exact-path bypass to paths in the current tool call; the current result is already in context. |
+| `maxOutputTokens` | unset | Optional cap for `event.options.maxTokens`. |
+| `charsPerToken` | `4` | Conservative character-to-token ratio. |
+| `fallbackContextWindow` | `0` | Used when the model registry has no limit; `0` disables enforcement. |
+| `logLevel` | `"error"` | `silent`, `error`, `info`, or `debug`. `debug` adds a per-request `diagnostics` block. |
+| `logFile` | unset | Optional JSON-lines log file. |
+| `logMaxBytes` | `10000000` | Rotate the log file to `<path>.1` above this size; `0` disables rotation. |
+
+The plugin always reads `.opencode/context-clues.json` from the canonical
+checkout, so every worktree on the machine uses the same per-member
+configuration. There is no `settingsFile` option. The file is optional: when it
+is absent, inline options apply; a malformed file is logged and ignored.
+
+## Protection and deduplication
+
+Two loss-control rules run before any size truncation:
+
+- **Deduplication.** If the same tool runs twice with identical arguments *and
+  identical output*, later results become a short pointer to the first output.
+  Equality is proven from the request's `tool-call` parts, so a call without
+  argument metadata is never collapsed, and a command that returned different
+  data is never collapsed. The default allowlist is read-only (`read`, `grep`,
+  `glob`, `list`); shell and patch tools are excluded, because their output is
+  a point-in-time observation rather than a cache. Both the allowlist and the
+  protection rules accept exact names and globs.
+- **Protection.** `protectedTools` defaults to `task`, `subagent`, `skill`,
+  `todowrite`, `todoread`, `question`, `compress`, `batch`, `plan_enter`,
+  `plan_exit`, `write`, and `edit`. `protectedFilePatterns` protects the call
+  that read, wrote, edited, or patched a matching path (`path`, `filePath`,
+  nested `multiedit` entries, and `patchText` headers are all extracted).
+  Relative patterns also match absolute call paths by segment suffix, so
+  `docs/**` protects `C:/repo/docs/AGENTS.md`.
+
+Both passes only run when the request is over budget, and only in `enforce`
+mode. Waiting for budget pressure keeps the cached prompt prefix stable: a
+request that already fits is never rewritten, so nothing before the newest
+message changes.
+
+The protected tail is chosen once per request. `keepRecentMessages` caps its
+message count, and `keepRecentTokens` (when positive) caps its estimated size.
+The newest message always stays, so the trigger of the current turn is never
+rewritten; older messages join the tail only while both limits allow. This
+matters because a count of eight messages can still be tens of thousands of
+tokens. With `keepRecentTokens: 0` the tail is exactly the last
+`keepRecentMessages` messages, as before.
+
+When a request is still over budget, the log line includes `totalTokens`
+(`fixed + afterTokens`), `excessTokens`, and a `residual` breakdown: old and
+recent tool results, tool-call inputs, assistant and user text, reasoning,
+committed placeholders, and structural overhead. The categories sum to the
+post-prune message estimate (`afterTokens`); adding `fixed` gives the whole
+request. `ceilingKind` distinguishes a soft-ceiling miss from a hard-ceiling
+miss; the former logs at `info`, the latter at `warn`.
+
+The last-resort passes run only after the regular truncation sweep has no
+eligible results left. If the sweep has nothing to do because every old result
+is already committed, the plugin first compacts old committed stubs that are
+still much larger than `placeholderTokens` (typically a protected-tail cap that
+aged out of the tail); the ledger text is updated in place. `trimReasoning:
+"last-resort"` then stubs every eligible plain old reasoning part in one pass
+(never `redacted-reasoning`, parts with a non-empty signature or encrypted
+payload, or parts whose `providerMetadata` carries opaque provider state).
+Taking the whole eligible prefix is deliberate: a deficit-sized trim is
+re-evaluated from the oldest part on every request, so as the request grows its
+frontier walks through the *start* of the prompt and each extension invalidates
+the provider's cache from that point; a measured 10-hour window spent 2.2M
+uncached prompt tokens on 15 such extensions, while calls that kept the
+frontier unchanged stayed at a 98% cache hit. Trimming all eligible parts keeps
+the frontier at the protected-tail boundary and leaves headroom instead of
+riding the ceiling. Routing metadata is kept without blocking the trim: an
+`itemId`, a `reasoningField`, an empty `signature`, and
+`reasoningEncryptedContent: null` carry no payload of their own. Metadata that
+can replay the reasoning text (`reasoningDetails`) or any unrecognized key is
+left alone. Then `maxRecentToolResultTokens` caps results in the protected
+tail, oldest first, so the newest result is trimmed last. That pass is
+deficit-aware: a result already below the configured cap is still trimmed when
+the request is over, so a burst of individually small new results cannot keep
+the request above the ceiling. These passes are off by default; expect them
+only on requests whose fixed cost, instructions, and recent turn already exceed
+the ceiling.
+
+Once a result is rewritten, the decision is committed to a per-session ledger.
+Later requests re-apply the stored placeholder verbatim, and new rewrites are
+appended; a committed rewrite is not re-truncated or moved unless the session
+is still over budget and an old stub is much larger than `placeholderTokens`
+(the compaction pass above). The frontier therefore grows forward as the
+conversation grows, instead of being recomputed from scratch. The ledger resets
+when the request stops extending the same history: the first tool-call id
+changes (host compaction replaced the prefix) or the message count drops (the
+host rewound).
+
+The ledger is persisted through `ctx.storage` under `ledger.v1.<sessionID>`,
+loaded on the session's first request, and re-saved only when it changes. A
+reset removes the durable copy, so a stale ledger cannot revive after a restart.
+Writes are serialized per session and never block the model call; a failed write
+only costs a rebuild after the next restart. The stored value holds the
+placeholder text, which includes a short excerpt of the original tool output.
+The ledger is capped at 64 sessions; without `ctx.storage` it degrades to memory
+for the process lifetime.
+
+An explicit empty array is authoritative: `dedupeTools: []` or
+`protectedTools: []` disables that rule set. A non-array value falls back to the
+default.
+
+## Debugging
+
+At setup the plugin logs one `enabled` line with the resolved options, including
+`charsPerToken`, the checkout directory, and the package `version` when
+`package.json` is readable, so a log identifies the loaded build; cleanup logs a
+matching `disabled` line with the registration count and lifetime. Every line
+carries `pid`, `workspace`, `projectID`, and a per-setup `setupId`, so one shared
+log file can be attributed across worktrees and host restarts. Per request,
+`logLevel: "debug"` logs one `context budget checked` line per request that fit
+without a rewrite, `tightened old tool results` when result truncation,
+deduplication, or old-stub compaction ran, and `tightened context` when only the
+last-resort reasoning or recent-result pass ran. Each line carries `messages`,
+`systemParts`, and `toolCount` so a fixed-cost estimate can be compared with the
+request that produced it. Besides the `residual` breakdown, the line carries a
+`diagnostics` block with counts and the five largest tool results:
+
+```json
+"diagnostics": {
+  "messages": 120,
+  "protectedMessages": 8,
+  "results": 60,
+  "rewrittenResults": 40,
+  "protectedResults": 5,
+  "top": [
+    {
+      "name": "shell",
+      "id": "call_...",
+      "tokens": 12000,
+      "recent": false,
+      "rewritten": false,
+      "protected": false,
+      "eligible": true
+    }
+  ],
+  "otherParts": [
+    { "type": "image", "count": 2, "tokens": 76000 }
+  ],
+  "envelope": 14800,
+  "otherPayload": 76000
+}
+```
+
+`eligible` means the truncation pass could rewrite that result on the next request. This is the data for tuning `keepRecentTokens`, `minToolResultTokens`, `protectedTools`, and `dedupeTools`. `otherParts` ranks the non-text part groups that make up the payload side of the `other` residual (images and file attachments are common); message and part envelopes are not included. `envelope` is the structural cost of message and part wrappers, and `otherPayload` is the full non-text payload total, so `envelope + otherPayload` equals the `other` field of `residual`. String user and assistant turns are attributed to `userText`/`assistantText`, not `other`. A non-zero `reshrunk` means the request was still over after the old-result sweep and old committed caps were compacted to `placeholderTokens`-sized stubs.
+
+When the last-resort pass finds old reasoning, the same line carries a compact
+`reasoningTrim` block:
+
+```json
+"reasoningTrim": {
+  "eligible": 42,
+  "skipped": 18,
+  "skippedReasons": { "signed": 0, "encrypted": 2, "metadata": 16, "other": 0 }
+}
+```
+
+`eligible` counts old reasoning parts the last-resort pass could replace;
+`skipped` counts those it refused. The pass replaces the whole eligible
+prefix in one go, so `reasoningTrimmed` normally equals `eligible` (a part
+whose marker would not be smaller is left alone). `skippedReasons` splits
+refusals by cause:
+`signed` (a non-empty signature), `encrypted` (a ciphertext, encrypted
+content, or encrypted reasoning detail), `metadata` (unrecognized provider
+metadata or reasoning text replayed from metadata), and `other` (redacted
+reasoning or no replaceable text). An over-budget line with
+`reasoningTrimmed: 0` and a high `skipped` count means the provider owns that
+reasoning and compaction, not this pass, is the lever; the reason counts say
+which case it is.
+
+The same line carries a `rot` block, a deterministic proxy for context rot:
+
+```json
+"rot": {
+  "age": { "last2": 12000, "last8": 34000, "older": 62000 },
+  "reasoningShare": 0.24,
+  "placeholderShare": 0.18,
+  "duplicates": {
+    "groups": 3,
+    "copies": 5,
+    "tokens": 18000,
+    "dedupeGroups": 2,
+    "dedupeCopies": 4,
+    "dedupeTokens": 16000
+  },
+  "superseded": { "results": 4, "tokens": 22000 }
+}
+```
+
+- `age`: estimated tokens in the last 2 messages, in messages 3–8 from the tail, and older.
+- `reasoningShare`: reasoning tokens as a share of the request.
+- `placeholderShare`: tokens already replaced by committed rewrites.
+- `duplicates`: repeated calls with identical arguments and identical output; `tokens` counts the redundant later copies. `dedupeGroups`/`dedupeCopies`/`dedupeTokens` are the subset whose tool is in `dedupeTools`, so they explain why `deduplicated` can be zero while duplicate groups exist (a repeated `shell` call, for example).
+- `superseded`: earlier reads of the same path with the same arguments but different output, i.e. a later read replaced them.
+
+These are signals, not a quality score. A high `older` or `superseded` value means the request is carrying stale material; a high `reasoningShare` or `placeholderShare` means truncation is near its floor and compaction or retrieval is the next lever. Debug lines are snapshots of one request; they are not stored anywhere except the configured JSONL `logFile`.
+
+Over-budget reporting is episode-based rather than per call: the first
+over-budget request and every 25th repeat log the full `residual` block, repeats
+also carry `overCalls`, `overSeconds`, and the episode's last totals, and the
+first fitting call adds `context back under the ceiling` with those totals. A
+repeat after 50 calls or one hour is logged at `warn` with `longEpisode: true`
+and a `hint`, because a sustained episode usually means the host compaction
+could not bring the history down; shorter repeats stay at `info`. If the plugin
+is disposed while a session is still over, cleanup logs
+`context over the ceiling at shutdown` at `warn` with the last totals and the
+same hint instead of losing the open episode. A saturated session can stay over
+for dozens of consecutive calls,
+so this keeps the log readable without hiding the episode. `logMaxBytes` rotates
+the JSONL file to `<path>.1` (one generation) at startup and every 500 appended
+lines.
+
+## Ephemeral retrieval (phase 1: shadow)
+
+Truncation is lossy: once a result is replaced, the original text is gone from the request. Ephemeral retrieval is the counterweight: keep the full text in a side store, rank it against the current task, and — later, in phase 2 — re-inject only the matching pieces into one request.
+
+Phase 1 ships the observation half only. Shadow capture happens inside the `enforce` pass, because it needs the exact moment a result would be replaced; keep `mode: "enforce"` (the default). With `retrievalMode: "shadow"` and `logLevel: "debug"` the plugin:
+
+1. captures the original text of a tool result when truncation replaces it,
+2. chunks it at line boundaries (~2,000 characters with a small overlap),
+3. builds a deterministic query from the last four contributing messages plus the most recent **substantive** user message as a task anchor (user text weighted highest, active file paths strongest; tool-result-only messages are skipped so parallel results cannot crowd out the call; host-injected `<background-result ...>` messages are skipped so shell job ids and command wrappers never become the anchor; continuation messages like "continue" or "please carry out the nex phase" are skipped),
+4. requires at least two substantive terms or an active path, so a continuation-only request retrieves nothing,
+5. counts each term once per message with a weight cap, so repetition cannot inflate the score, and drops opaque identifiers and credential-like tokens (long hex strings, mixed letter/digit hashes) while keeping pure numbers such as a ticket id,
+6. ranks the chunks with BM25 plus a path-match boost, caps selection at two chunks per source call, and drops hits below the `retrievalMinScore` of `30` (exact path matches bypass it, unless the path belongs to the current tool call);
+7. logs the result at debug level.
+
+Nothing is injected and the outgoing request is unchanged. Capture itself is also debug-gated in phase 1, so `shadow` at info level costs nothing. Captured chunks live under `retrieval.v1.<sessionID>` in plugin storage, capped by `retrievalMaxChunks` and `retrievalMaxBytes`; the oldest chunks are evicted first.
+
+Paths are used for the fixed match boost, not as directory terms. Before tokenizing text, directory components are replaced with the basename, so an absolute worktree path cannot flood the query with `var`, `www`, `html`, the session id, or `web`/`src`; ratios (`50/50`), ports (`11434/api`), and URLs are dropped entirely, while prose pairs like `read/write` still tokenize. CamelCase is split only when the uppercase letter starts a new word, so a long uppercase digest or ID stays one token and the opaque-term filter drops it whole; splitting on every digit-to-uppercase boundary used to leave short hex fragments (`a3`, `a23`, `ac69`, `ae6081`) in the query. A path written without a leading slash but starting at a known root (`var/www/...`, `tmp/...`) is normalized back to an absolute path for the exact match. A query with no text terms but an active path still retrieves exact path matches, and an exact path match bypasses `retrievalMinScore` - except for paths in the newest tool-call message (`retrievalExcludeCurrentPaths`), because that result is already in context. The store resets on the same signals as the ledger (first tool-call id changes, or the message count drops), so retrieval never reaches across a compaction boundary.
+
+The debug line gains a `retrieval` block. `terms` lists the twelve query terms with the highest BM25 contribution to the current chunk store; terms that match no chunk contribute nothing and are omitted, so query noise cannot crowd the line. When nothing matches, the raw query terms are shown instead. Opaque identifiers are filtered from the query, but `terms` still derives from real user text, so treat the debug log as sensitive.
+
+```json
+"retrieval": {
+  "mode": "shadow",
+  "gated": false,
+  "terms": ["checkout", "discount", "swr", "509"],
+  "paths": ["src/checkout.ts"],
+  "window": { "scanned": 12, "considered": 4, "used": 4, "toolOnly": 8 },
+  "candidates": 12,
+  "selected": [
+    {
+      "id": "call_abc:0",
+      "tool": "read",
+      "paths": ["src/checkout.ts"],
+      "score": 8.42,
+      "tokens": 480
+    }
+  ],
+  "wouldInjectTokens": 480
+}
+```
+
+`window` shows what the query builder saw: `scanned` is the request size, `considered` counts messages with text or a tool call, `used` is the sliced window plus the user-message anchor, `toolOnly` counts skipped result-only messages, and `injected` counts host-injected user-role messages such as `<background-result ...>` that were skipped. `gated` is `true` when there were fewer than two substantive terms and no path; in that case nothing is ranked, even if the store has chunks. If `used` is 0 while the request is large, the recent history has no task signal and retrieval correctly stays quiet.
+
+Use it to judge query quality before trusting retrieval. A long run of `gated: true` is expected in sessions that mostly say "continue"; it means the gate is doing its job. If `selected` is empty or irrelevant while `gated` is false and `placeholderShare` is high, the query builder or score threshold needs work; if the hits look right, phase 2 can add the tail-injected evidence block and reserve-before-prune ordering.
+
+## Registration
+
+```jsonc
+{
+  "plugins": ["/softs/opencode-context-clues"]
+}
+```
+
+The plugin packages export `src/index.ts` directly; there is no build step.
+
+## Development
+
+```sh
+npm install
+npm run check
+```
+
+Tests are unit-level and do not need an OpenCode server.
+
+## Design notes
+
+- The budget is intentionally enforced on the outgoing request only. Persisted
+  history is unchanged, so the next call can make a different decision.
+- The default ceiling is much lower than a 1M-token model window. Raise it when
+  a task genuinely needs a long working set; lower it when latency or cost
+  matters more than breadth.
+- Tool output is the largest source of avoidable context. Prefer narrow
+  commands, `read` with offset/limit, and `grep` with limits.
+- `keepRecentMessages` alone is a count, not a size bound. When the last few
+  messages can be large, set `keepRecentTokens` so the protected tail has a
+  real ceiling; the pass then truncates the oldest results inside the window
+  only when the older results were not enough.
+- The next layer injects ephemeral retrieval evidence at the tail of the
+  request once shadow ranking proves trustworthy, and keeps durable
+  objective/decision state in session instructions. Phase 1 already captures,
+  indexes, and ranks; it deliberately stops before injection.

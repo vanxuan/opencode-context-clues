@@ -1,0 +1,7 @@
+context-clues
+
+A per-call context budgeter for OpenCode 2.
+
+This package currently governs the outgoing request size by truncating old
+tool results. Retrieval-augmented evidence injection and durable session state
+are planned follow-up work.

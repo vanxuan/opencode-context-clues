@@ -1,0 +1,662 @@
+import { Buffer } from "node:buffer"
+import { getFilePaths } from "./protect.js"
+import type { RequestMessage, ToolCallInfo } from "./types.js"
+
+export const RETRIEVAL_VERSION = 1
+export const RETRIEVAL_KEY_PREFIX = `retrieval.v${RETRIEVAL_VERSION}`
+
+const CHUNK_CHARS = 2_000
+const CHUNK_OVERLAP = 200
+const QUERY_WINDOW = 4
+const QUERY_TERM_LIMIT = 64
+const QUERY_PATH_LIMIT = 8
+const QUERY_TEXT_LIMIT = 4_000
+const BM25_K1 = 1.2
+const BM25_B = 0.75
+const PATH_BOOST = 4
+const MAX_PER_CALL = 2
+
+const STOPWORDS = new Set([
+  "the", "and", "for", "with", "this", "that", "from", "into", "about", "what",
+  "when", "where", "which", "while", "your", "you", "are", "was", "were", "have",
+  "has", "had", "not", "but", "can", "could", "should", "would", "will", "just",
+  "then", "than", "them", "they", "their", "there", "here", "also", "only", "some",
+  "such", "more", "most", "much", "very", "been", "being", "does", "did", "doing",
+  "how", "why", "all", "any", "each", "other", "our", "out", "own", "same", "too",
+  "now", "new", "use", "used", "using",
+  "am", "an", "as", "at", "be", "by", "do", "if", "in", "is", "it", "me", "my",
+  "no", "of", "on", "or", "so", "to", "up", "us", "we", "please",
+])
+
+/**
+ * Purely conversational words. A user message made only of these is a
+ * continuation ("continue", "please carry out the nex phase") and must not
+ * become the task anchor for retrieval.
+ */
+const CONTINUATION = new Set([
+  "continue", "carry", "nex", "proceed", "ok", "okay", "yes", "yeah", "sure",
+  "thanks", "thank", "sounds", "great", "keep", "going", "ahead", "resume", "next",
+])
+
+const MIN_SUBSTANTIVE_TERMS = 2
+const MAX_TERM_WEIGHT = 6
+
+/**
+ * Host-injected messages that share the user role. They carry shell/subagent
+ * wrappers and job ids, not the person's request, and must never become the
+ * task anchor or contribute bag-of-words terms.
+ */
+const INJECTED_TEXT = /^\s*<(?:background|task|subagent|shell|command|system|environment|instructions)[a-z-]*(?:\s|>)/i
+
+const FILE_EXTENSIONS = [
+  "ts", "tsx", "js", "jsx", "mjs", "cjs",
+  "php", "phtml", "py", "go", "rs", "java", "kt",
+  "json", "jsonc", "md", "mdx", "css", "scss", "less",
+  "html", "htm", "vue", "svelte", "yml", "yaml", "xml",
+  "sh", "bash", "zsh", "sql", "toml", "ini", "conf",
+  "env", "txt", "log", "lock", "graphql", "gql", "proto",
+  "png", "jpg", "jpeg", "gif", "svg", "webp",
+] as const
+
+/**
+ * Broad candidate matcher: any multi-segment slash path, or a bare filename
+ * with a known extension. Candidates are validated before they become boost
+ * paths; text is sanitized whether or not the candidate is plausible.
+ */
+const PATH_CANDIDATE = new RegExp(
+  String.raw`[\\/]?(?:[\w.@:+-]+[\\/])+[\w.@:+-]+|[\w-]+\.(?:${FILE_EXTENSIONS.join("|")})\b`,
+  "g",
+)
+
+const URL_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"')]+/gi
+
+/** First segments that are roots, so a path written without `/` still matches. */
+const KNOWN_ROOTS = new Set([
+  "var", "tmp", "home", "usr", "etc", "opt", "mnt", "srv", "root",
+  "proc", "dev", "sys", "run", "media", "workspace", "softs",
+])
+
+export interface RetrievalChunk {
+  readonly id: string
+  readonly callId: string
+  readonly tool: string
+  readonly paths: readonly string[]
+  readonly text: string
+  readonly tokens: number
+  readonly seq: number
+}
+
+export interface RetrievalState {
+  chunks: RetrievalChunk[]
+  nextSequence: number
+  firstCallId?: string
+  messageCount: number
+}
+
+export interface RetrievalQuery {
+  readonly terms: ReadonlyMap<string, number>
+  readonly paths: readonly string[]
+  readonly window: RetrievalQueryWindow
+  /** Too few substantive terms and no path: retrieval must stay silent. */
+  readonly gated: boolean
+}
+
+/** What the query builder looked at; small enough to keep in the shadow line. */
+export interface RetrievalQueryWindow {
+  readonly scanned: number
+  readonly considered: number
+  readonly used: number
+  readonly toolOnly: number
+  /** Host-injected user-role messages skipped as anchors and term sources. */
+  readonly injected: number
+}
+
+export interface RetrievalHit {
+  readonly chunk: RetrievalChunk
+  readonly score: number
+}
+
+export interface IndexedChunk {
+  readonly chunk: RetrievalChunk
+  readonly length: number
+  readonly termFreq: ReadonlyMap<string, number>
+}
+
+export interface RetrievalIndex {
+  readonly chunks: readonly IndexedChunk[]
+  readonly documentFreq: ReadonlyMap<string, number>
+  readonly averageLength: number
+}
+
+export interface RetrievalCapture {
+  readonly callId: string
+  readonly tool: string
+  readonly paths: readonly string[]
+  readonly text: string
+}
+
+export interface RetrievalLimits {
+  readonly maxChunks: number
+  readonly maxBytes: number
+  readonly charsPerToken: number
+}
+
+export interface RetrievalShadow {
+  readonly mode: "shadow"
+  readonly gated: boolean
+  readonly terms: readonly string[]
+  readonly paths: readonly string[]
+  readonly window: RetrievalQueryWindow
+  readonly candidates: number
+  readonly selected: readonly {
+    readonly id: string
+    readonly tool: string
+    readonly paths: readonly string[]
+    readonly score: number
+    readonly tokens: number
+  }[]
+  readonly wouldInjectTokens: number
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function partsOf(content: unknown): unknown[] {
+  return Array.isArray(content) ? content : []
+}
+
+export function normalizePath(value: string): string {
+  return value.replace(/\\/g, "/").replace(/^\.\//, "")
+}
+
+function basename(value: string): string {
+  const parts = normalizePath(value).split("/")
+  return parts[parts.length - 1] ?? value
+}
+
+function isPlausiblePath(value: string): boolean {
+  const normalized = normalizePath(value)
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(normalized)) return false
+  if (normalized.includes("..")) return false
+
+  const extension = /\.([a-z0-9]+)$/i.exec(normalized)?.[1]?.toLowerCase()
+  if (extension && (FILE_EXTENSIONS as readonly string[]).includes(extension)) return true
+
+  const segments = normalized.split("/").filter(Boolean)
+  if (segments.length < 3) return false
+  if (!segments.some((segment) => /[a-z]/i.test(segment))) return false
+
+  // Reject port/ratio fragments like `11434/api/v1`; keep `/opt/a/b`.
+  const first = segments[0] ?? ""
+  if (!normalized.startsWith("/") && /^\d+$/.test(first)) return false
+
+  return true
+}
+
+/** Keep the leading slash (or drive) so text paths can match tool-call paths. */
+function normalizeExtractedPath(value: string): string {
+  const normalized = normalizePath(value)
+  if (/^[a-z]:\//i.test(normalized)) return normalized
+  if (normalized.startsWith("/")) return normalized
+
+  const first = normalized.split("/")[0] ?? ""
+  return KNOWN_ROOTS.has(first) ? `/${normalized}` : normalized
+}
+
+function extractPaths(text: string): string[] {
+  const matches = text.match(PATH_CANDIDATE)
+  if (!matches) return []
+
+  const paths = new Set<string>()
+  for (const match of matches) {
+    if (!isPlausiblePath(match)) continue
+    paths.add(normalizeExtractedPath(match))
+  }
+  return [...paths]
+}
+
+/**
+ * Replace directory paths with their basename before tokenizing, so absolute
+ * worktree paths and session ids cannot dominate the query. Ratios, ports and
+ * URLs are dropped entirely; ordinary prose pairs like `read/write` survive.
+ */
+function stripTextPaths(text: string): string {
+  return text.replace(URL_PATTERN, " ").replace(PATH_CANDIDATE, (match) => {
+    if (match.includes("://")) return " "
+    if (isPlausiblePath(match)) return ` ${basename(match)} `
+
+    const segments = match.split("/").filter(Boolean)
+    const numeric = segments.length === 2
+      && segments.some((segment) => /^[0-9.]+$/.test(segment))
+    return numeric ? " " : match
+  })
+}
+
+/** Split identifiers and paths into lowercase terms, dropping stopwords. */
+export function tokenize(text: string): string[] {
+  if (!text) return []
+  return text
+    .normalize("NFKC")
+    // Split camelCase only when the uppercase letter starts a word
+    // (`fooBar` -> `foo Bar`, `v2Beta` -> `v2 Beta`). A digit alone is not a
+    // boundary: uppercase hex/ID runs such as a 64-char SHA256 have digits
+    // before uppercase letters everywhere, and splitting them there shatters
+    // one identifier into short hex fragments (`a23`, `ac69`) that slip past
+    // the opaque-term filter and pollute the BM25 query. The lookahead keeps
+    // the match one character wide so adjacent words (`ById`) still split.
+    .replace(/([a-z0-9])(?=[A-Z][a-z])/g, "$1 ")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length >= 2 && !STOPWORDS.has(token))
+}
+
+/** Split large text at line boundaries with a small overlap. */
+export function chunkText(text: string, maxChars = CHUNK_CHARS, overlap = CHUNK_OVERLAP): string[] {
+  const normalized = text.replace(/\r\n/g, "\n").trim()
+  if (!normalized) return []
+  if (normalized.length <= maxChars) return [normalized]
+
+  const chunks: string[] = []
+  let start = 0
+
+  while (start < normalized.length) {
+    let end = Math.min(normalized.length, start + maxChars)
+    if (end < normalized.length) {
+      const newline = normalized.lastIndexOf("\n", end)
+      if (newline > start + Math.floor(maxChars / 2)) end = newline
+    }
+
+    const piece = normalized.slice(start, end).trim()
+    if (piece) chunks.push(piece)
+    if (end >= normalized.length) break
+
+    const next = end - overlap
+    start = next > start ? next : start + 1
+  }
+
+  return chunks
+}
+
+function byteLength(text: string): number {
+  return Buffer.byteLength(text, "utf8")
+}
+
+export function createRetrievalState(
+  firstCallId: string | undefined,
+  messageCount: number,
+): RetrievalState {
+  return {
+    chunks: [],
+    nextSequence: 0,
+    messageCount,
+    ...(firstCallId !== undefined ? { firstCallId } : {}),
+  }
+}
+
+/**
+ * Keep the newest chunks within both caps. Returns how many were evicted so
+ * the caller can mark the durable copy dirty.
+ */
+export function trimState(state: RetrievalState, maxChunks: number, maxBytes: number): number {
+  const chunkLimit = Math.max(0, Math.floor(maxChunks))
+  const byteLimit = Math.max(0, Math.floor(maxBytes))
+  let evicted = 0
+  let total = state.chunks.reduce((sum, chunk) => sum + byteLength(chunk.text), 0)
+
+  while (state.chunks.length > chunkLimit || total > byteLimit) {
+    const oldest = state.chunks.shift()
+    if (!oldest) break
+    total -= byteLength(oldest.text)
+    evicted += 1
+  }
+
+  return evicted
+}
+
+/** Store the original text of a result that is about to be replaced. */
+export function captureChunks(
+  state: RetrievalState,
+  capture: RetrievalCapture,
+  limits: RetrievalLimits,
+): { added: number; evicted: number } {
+  if (limits.maxChunks <= 0 || limits.maxBytes <= 0) return { added: 0, evicted: 0 }
+  if (state.chunks.some((chunk) => chunk.callId === capture.callId)) {
+    return { added: 0, evicted: 0 }
+  }
+
+  const pieces = chunkText(capture.text)
+  let added = 0
+
+  for (let index = 0; index < pieces.length; index += 1) {
+    const text = pieces[index]
+    if (!text) continue
+    state.chunks.push({
+      id: `${capture.callId}:${index}`,
+      callId: capture.callId,
+      tool: capture.tool,
+      paths: capture.paths.map(normalizePath),
+      text,
+      tokens: Math.ceil(text.length / Math.max(1, limits.charsPerToken)),
+      seq: state.nextSequence,
+    })
+    state.nextSequence += 1
+    added += 1
+  }
+
+  return { added, evicted: trimState(state, limits.maxChunks, limits.maxBytes) }
+}
+
+function messageText(message: RequestMessage): string {
+  if (typeof message.content === "string") return message.content
+  return partsOf(message.content)
+    .filter(isRecord)
+    .filter((part) => part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text as string)
+    .join(" ")
+}
+
+function isInjectedMessage(message: RequestMessage): boolean {
+  if (typeof message.content === "string") return INJECTED_TEXT.test(message.content)
+  return partsOf(message.content).some(
+    (part) => isRecord(part)
+      && part.type === "text"
+      && typeof part.text === "string"
+      && INJECTED_TEXT.test(part.text),
+  )
+}
+
+/**
+ * Identifiers, hashes, and credential fragments make poor BM25 terms: they are
+ * rare, so IDF ranks them highly, but they match incidental text instead of the
+ * task. Pure numbers stay because a ticket number such as `597` is meaningful.
+ */
+function isOpaqueTerm(term: string): boolean {
+  if (term.length < 8) return false
+  if (!/[a-z]/i.test(term)) return false
+  if (/^[0-9a-f]+$/i.test(term)) return true
+  return /\d/.test(term)
+}
+
+function substantiveTerms(text: string): string[] {
+  return tokenize(text).filter((term) => !CONTINUATION.has(term) && !isOpaqueTerm(term))
+}
+
+function isSubstantiveUserMessage(message: RequestMessage): boolean {
+  return message.role === "user"
+    && !isInjectedMessage(message)
+    && substantiveTerms(messageText(message)).length >= MIN_SUBSTANTIVE_TERMS
+}
+
+/**
+ * Build a deterministic query from the recent conversation. Tool-result-only
+ * messages are skipped, so a burst of parallel results cannot crowd out the
+ * assistant text or tool call that produced them. Host-injected user-role
+ * messages (`<background-result ...>`, `<system-reminder ...>`) are skipped and
+ * counted, so shell job ids never become the task anchor. The most recent
+ * *substantive* user message is always included as the task anchor, even when
+ * it predates the window; continuation messages ("continue", "please carry out
+ * the nex phase") are skipped. Each term counts once per message, capped, so
+ * repetition cannot inflate the score; opaque identifiers are dropped. Paths
+ * are used for an exact match boost, not as bag-of-words terms.
+ */
+export function buildQuery(
+  messages: readonly RequestMessage[],
+  toolCalls: ReadonlyMap<string, ToolCallInfo>,
+  window = QUERY_WINDOW,
+): RetrievalQuery {
+  const terms = new Map<string, number>()
+  const paths = new Set<string>()
+  let toolOnly = 0
+  let injected = 0
+
+  const addText = (text: string, weight: number): void => {
+    const seen = new Set<string>()
+    for (const term of tokenize(text.slice(0, QUERY_TEXT_LIMIT))) {
+      if (CONTINUATION.has(term) || seen.has(term) || isOpaqueTerm(term)) continue
+      seen.add(term)
+      terms.set(term, Math.min(MAX_TERM_WEIGHT, (terms.get(term) ?? 0) + weight))
+    }
+  }
+
+  const contributing: RequestMessage[] = []
+
+  for (const message of messages) {
+    const parts = partsOf(message.content)
+    const isTool = message.role === "tool"
+      || parts.some((part) => isRecord(part) && part.type === "tool-result")
+    const isInjected = !isTool && isInjectedMessage(message)
+
+    if (isInjected) {
+      injected += 1
+      continue
+    }
+
+    const hasText = !isTool && parts.some(
+      (part) => isRecord(part) && part.type === "text"
+        && typeof part.text === "string" && part.text.trim().length > 0,
+    )
+    const hasCall = !isTool && parts.some((part) => {
+      if (!isRecord(part) || part.type !== "tool-call") return false
+      return typeof part.id === "string" && toolCalls.has(part.id)
+    })
+
+    if (hasText || hasCall) contributing.push(message)
+    else if (isTool) toolOnly += 1
+  }
+
+  const used = contributing.slice(-Math.max(1, window))
+  const anchor = [...contributing].reverse().find(isSubstantiveUserMessage)
+
+  if (anchor && !used.includes(anchor)) used.unshift(anchor)
+
+  for (const message of used) {
+    const user = message.role === "user"
+
+    for (const part of partsOf(message.content)) {
+      if (!isRecord(part)) continue
+
+      if (part.type === "text" && typeof part.text === "string") {
+        for (const path of extractPaths(part.text)) paths.add(path)
+        addText(stripTextPaths(part.text), user ? 3 : 1)
+        continue
+      }
+
+      if (part.type === "tool-call") {
+        const id = typeof part.id === "string" ? part.id : undefined
+        const call = id ? toolCalls.get(id) : undefined
+        if (!call) continue
+        for (const path of getFilePaths(call.name, call.input)) {
+          paths.add(normalizePath(path))
+        }
+      }
+    }
+  }
+
+  const boundedTerms = [...terms.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, QUERY_TERM_LIMIT)
+
+  const selectedPaths = [...paths].slice(0, QUERY_PATH_LIMIT)
+
+  return {
+    terms: new Map(boundedTerms),
+    paths: selectedPaths,
+    window: {
+      scanned: messages.length,
+      considered: contributing.length,
+      used: used.length,
+      toolOnly,
+      injected,
+    },
+    gated: terms.size < MIN_SUBSTANTIVE_TERMS && selectedPaths.length === 0,
+  }
+}
+
+/**
+ * Paths touched by the newest tool-call message. These are already represented
+ * by the current result, so the retrieval exact-path bypass should not select
+ * older chunks from the same files.
+ */
+export function currentToolPaths(
+  messages: readonly RequestMessage[],
+  toolCalls: ReadonlyMap<string, ToolCallInfo>,
+): string[] {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (!message) continue
+
+    const paths = new Set<string>()
+    let sawCall = false
+
+    for (const part of partsOf(message.content)) {
+      if (!isRecord(part) || part.type !== "tool-call") continue
+      sawCall = true
+      const id = typeof part.id === "string" ? part.id : undefined
+      const call = id ? toolCalls.get(id) : undefined
+      if (!call) continue
+      for (const path of getFilePaths(call.name, call.input)) paths.add(normalizePath(path))
+    }
+
+    if (sawCall) return [...paths]
+  }
+
+  return []
+}
+
+export function createIndex(chunks: readonly RetrievalChunk[]): RetrievalIndex {
+  const documentFreq = new Map<string, number>()
+  let totalLength = 0
+
+  const indexed = chunks.map((chunk) => {
+    const tokens = tokenize(`${chunk.text} ${chunk.paths.join(" ")}`)
+    const termFreq = new Map<string, number>()
+    for (const token of tokens) termFreq.set(token, (termFreq.get(token) ?? 0) + 1)
+    for (const term of termFreq.keys()) {
+      documentFreq.set(term, (documentFreq.get(term) ?? 0) + 1)
+    }
+    totalLength += tokens.length
+    return { chunk, length: tokens.length, termFreq }
+  })
+
+  return {
+    chunks: indexed,
+    documentFreq,
+    averageLength: indexed.length > 0 ? totalLength / indexed.length : 0,
+  }
+}
+
+export function search(
+  index: RetrievalIndex,
+  query: RetrievalQuery,
+  topK = 4,
+  minScore = 1.5,
+  maxPerCall = MAX_PER_CALL,
+  excludePaths: readonly string[] = [],
+): RetrievalHit[] {
+  if (index.chunks.length === 0 || query.gated) return []
+  if (query.terms.size === 0 && query.paths.length === 0) return []
+
+  const total = index.chunks.length
+  const average = index.averageLength > 0 ? index.averageLength : 1
+  const excluded = new Set(excludePaths.map(normalizePath))
+  const hits: RetrievalHit[] = []
+
+  for (const entry of index.chunks) {
+    let score = 0
+
+    for (const [term, weight] of query.terms) {
+      const frequency = entry.termFreq.get(term)
+      if (!frequency) continue
+      const documentFrequency = index.documentFreq.get(term) ?? 0
+      const idf = Math.log(1 + (total - documentFrequency + 0.5) / (documentFrequency + 0.5))
+      const norm = 1 - BM25_B + BM25_B * (entry.length / average)
+      score += (weight * idf * (frequency * (BM25_K1 + 1))) / (frequency + BM25_K1 * norm)
+    }
+
+    let exactPath = false
+    for (const path of query.paths) {
+      if (excluded.has(normalizePath(path))) continue
+      if (entry.chunk.paths.includes(path)) {
+        score += PATH_BOOST
+        exactPath = true
+      } else if (entry.chunk.paths.some((candidate) => basename(candidate) === basename(path))) {
+        score += PATH_BOOST / 2
+      }
+    }
+
+    if (score <= 0) continue
+    if (score < minScore && !exactPath) continue
+    hits.push({ chunk: entry.chunk, score: Number(score.toFixed(6)) })
+  }
+
+  hits.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.chunk.seq - a.chunk.seq ||
+      a.chunk.id.localeCompare(b.chunk.id),
+  )
+
+  const limit = Math.max(1, Math.floor(topK))
+  const perCall = Math.max(1, Math.floor(maxPerCall))
+  const selected: RetrievalHit[] = []
+  const perCallCount = new Map<string, number>()
+
+  for (const hit of hits) {
+    if (selected.length >= limit) break
+    const count = perCallCount.get(hit.chunk.callId) ?? 0
+    if (count >= perCall) continue
+    perCallCount.set(hit.chunk.callId, count + 1)
+    selected.push(hit)
+  }
+
+  return selected
+}
+
+/**
+ * Rank query terms by their actual BM25 contribution for this corpus, so the
+ * shadow line shows what matched instead of the first twelve by raw weight.
+ * A term absent from every chunk contributes nothing and is omitted; when
+ * nothing matches at all, fall back to the raw query terms for diagnosis.
+ */
+function reportTerms(query: RetrievalQuery, index: RetrievalIndex, limit = 12): string[] {
+  const total = index.chunks.length
+  if (total === 0) return [...query.terms.keys()].slice(0, limit)
+
+  const ranked = [...query.terms.entries()]
+    .map(([term, weight]) => {
+      const documentFrequency = index.documentFreq.get(term) ?? 0
+      if (documentFrequency === 0) return { term, contribution: 0 }
+      const idf = Math.log(1 + (total - documentFrequency + 0.5) / (documentFrequency + 0.5))
+      return { term, contribution: weight * idf }
+    })
+    .filter((entry) => entry.contribution > 0)
+    .sort((a, b) => b.contribution - a.contribution || a.term.localeCompare(b.term))
+
+  const terms = ranked.slice(0, limit).map((entry) => entry.term)
+  return terms.length > 0 ? terms : [...query.terms.keys()].slice(0, limit)
+}
+
+export function shadowResult(
+  query: RetrievalQuery,
+  index: RetrievalIndex,
+  hits: readonly RetrievalHit[],
+): RetrievalShadow {
+  return {
+    mode: "shadow",
+    gated: query.gated,
+    terms: reportTerms(query, index),
+    paths: query.paths.slice(0, 4),
+    window: query.window,
+    candidates: index.chunks.length,
+    selected: hits.map((hit) => ({
+      id: hit.chunk.id,
+      tool: hit.chunk.tool,
+      paths: hit.chunk.paths.slice(0, 2),
+      score: hit.score,
+      tokens: hit.chunk.tokens,
+    })),
+    wouldInjectTokens: hits.reduce((sum, hit) => sum + hit.chunk.tokens, 0),
+  }
+}

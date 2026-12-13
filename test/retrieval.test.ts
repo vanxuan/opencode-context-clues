@@ -1,0 +1,385 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import {
+  buildQuery,
+  captureChunks,
+  chunkText,
+  createIndex,
+  createRetrievalState,
+  currentToolPaths,
+  search,
+  shadowResult,
+  tokenize,
+  trimState,
+  type RetrievalChunk,
+  type RetrievalQuery,
+} from "../src/retrieval.js"
+import { indexToolCalls } from "../src/protect.js"
+import type { RequestMessage } from "../src/types.js"
+
+function userMessage(text: string): RequestMessage {
+  return { role: "user", content: [{ type: "text", text }] }
+}
+
+function callMessage(id: string, name: string, input: unknown): RequestMessage {
+  return { role: "assistant", content: [{ type: "tool-call", id, name, input }] }
+}
+
+function toolMessage(id: string, name: string, value: string): RequestMessage {
+  return {
+    role: "tool",
+    content: [{ type: "tool-result", id, name, result: { type: "text", value } }],
+  }
+}
+
+function chunk(id: string, path: string, text: string, seq: number, callId = id): RetrievalChunk {
+  return { id, callId, tool: "read", paths: [path], text, tokens: 20, seq }
+}
+
+test("tokenize splits identifiers and paths", () => {
+  assert.deepEqual(tokenize("applyDiscount src/checkout.ts SWA-509"), [
+    "apply", "discount", "src", "checkout", "ts", "swa", "509",
+  ])
+  assert.deepEqual(tokenize("the and for"), [])
+})
+
+test("chunkText keeps pieces within the limit", () => {
+  const text = `${"a".repeat(100)}\n${"b".repeat(100)}`
+  const chunks = chunkText(text, 120, 20)
+
+  assert.ok(chunks.length > 1)
+  assert.ok(chunks.every((piece) => piece.length <= 120))
+  assert.match(chunks[0] ?? "", /^a/)
+  assert.match(chunks[chunks.length - 1] ?? "", /b$/)
+})
+
+test("captureChunks adds, deduplicates, and evicts by cap", () => {
+  const state = createRetrievalState(undefined, 1)
+  const capture = {
+    callId: "call-1",
+    tool: "read",
+    paths: ["src/a.ts"],
+    text: "x".repeat(5_000),
+  }
+  const limits = { maxChunks: 2, maxBytes: 1_000_000, charsPerToken: 4 }
+
+  const first = captureChunks(state, capture, limits)
+  assert.equal(first.added, 3)
+  assert.equal(first.evicted, 1)
+  assert.equal(state.chunks.length, 2)
+
+  const second = captureChunks(state, capture, limits)
+  assert.equal(second.added, 0)
+  assert.equal(state.chunks.length, 2)
+})
+
+test("captureChunks evicts by byte cap", () => {
+  const state = createRetrievalState(undefined, 1)
+  const result = captureChunks(
+    state,
+    { callId: "call-1", tool: "read", paths: [], text: "y".repeat(4_000) },
+    { maxChunks: 10, maxBytes: 2_500, charsPerToken: 4 },
+  )
+
+  assert.ok(result.added > 1)
+  assert.ok(state.chunks.length < result.added)
+  assert.ok(state.chunks.reduce((sum, entry) => sum + entry.text.length, 0) <= 2_500)
+})
+
+test("buildQuery weights user text and collects active paths", () => {
+  const messages = [
+    userMessage("fix the checkout discount in src/checkout.ts"),
+    callMessage("call-1", "read", { path: "src/cart.ts" }),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages))
+
+  assert.ok((query.terms.get("checkout") ?? 0) >= 3)
+  assert.ok(query.terms.has("discount"))
+  assert.ok(query.paths.includes("src/checkout.ts"))
+  assert.ok(query.paths.includes("src/cart.ts"))
+})
+
+test("search ranks the path match first", () => {
+  const chunks = [
+    chunk("one", "src/checkout.ts", "function applyDiscount(cart) { return cart.total * 0.9 }", 0),
+    chunk("two", "src/cart.ts", "function addItem(cart, item) { cart.items.push(item) }", 1),
+  ]
+  const index = createIndex(chunks)
+  const query = buildQuery([userMessage("fix the checkout discount")], new Map())
+  const hits = search(index, query, 4, 0)
+
+  assert.equal(hits[0]?.chunk.id, "one")
+  assert.equal(search(index, query, 4, 0)[0]?.chunk.id, hits[0]?.chunk.id)
+})
+
+test("buildQuery skips tool-result messages when filling the window", () => {
+  const messages = [
+    callMessage("call-1", "read", { path: "src/checkout.ts" }),
+    toolMessage("call-1", "read", "first output"),
+    toolMessage("call-2", "read", "second output"),
+    toolMessage("call-3", "read", "third output"),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages), 2)
+
+  assert.deepEqual(query.window, { scanned: 4, considered: 1, used: 1, toolOnly: 3, injected: 0 })
+  assert.deepEqual(query.paths, ["src/checkout.ts"])
+  assert.equal(query.terms.size, 0)
+})
+
+test("search matches an exact path even when the query has no text terms", () => {
+  const messages = [callMessage("call-1", "read", { path: "src/checkout.ts" })]
+  const query = buildQuery(messages, indexToolCalls(messages))
+  const index = createIndex([chunk("one", "src/checkout.ts", "totally different words", 0)])
+  const hits = search(index, query, 4, 30)
+
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0]?.chunk.id, "one")
+  assert.equal(hits[0]?.score, 4)
+})
+
+test("search can exclude the active tool-call paths from the exact-path bypass", () => {
+  const messages = [callMessage("call-1", "read", { path: "src/checkout.ts" })]
+  const query = buildQuery(messages, indexToolCalls(messages))
+  const index = createIndex([chunk("one", "src/checkout.ts", "totally different words", 0)])
+
+  assert.equal(search(index, query, 4, 30).length, 1)
+  assert.deepEqual(search(index, query, 4, 30, undefined, ["src/checkout.ts"]), [])
+  assert.deepEqual(search(index, query, 4, 30, undefined, ["src/other.ts"]).length, 1)
+})
+
+test("currentToolPaths reads the newest tool-call message", () => {
+  const messages = [
+    userMessage("inspect both files"),
+    callMessage("call-1", "read", { path: "src/a.ts" }),
+    toolMessage("call-1", "read", "first"),
+    callMessage("call-2", "read", { path: "src/b.ts" }),
+    toolMessage("call-2", "read", "second"),
+  ]
+
+  assert.deepEqual(currentToolPaths(messages, indexToolCalls(messages)), ["src/b.ts"])
+  assert.deepEqual(currentToolPaths([userMessage("no calls")], new Map()), [])
+})
+
+test("buildQuery strips directory noise from text paths", () => {
+  const absolute = "/var/www/html/.worktrees/swa-ses_dea2bdc70ffed6sT9tpBlVoATy/web/src/TrackOrderPopup.tsx"
+  const query = buildQuery(
+    [userMessage(`fix the checkout popup at ${absolute} with width 50/50 and port 11434/api; see https://example.com/foo`)],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [absolute])
+  assert.equal(query.terms.has("checkout"), true)
+  assert.equal(query.terms.has("track"), true)
+  assert.equal(query.terms.has("order"), true)
+  assert.equal(query.terms.has("popup"), true)
+  for (const noise of ["var", "www", "html", "worktrees", "swa", "dea2bdc70ffed6s", "web", "src", "50", "11434", "api", "https", "example", "com", "foo"]) {
+    assert.equal(query.terms.has(noise), false, `unexpected term: ${noise}`)
+  }
+})
+
+test("buildQuery restores a leading slash on known roots and keeps prose pairs", () => {
+  const query = buildQuery(
+    [userMessage("read var/www/html/app/code/Magenest/CheckOrder/Model/Order.php and read/write support")],
+    new Map(),
+  )
+
+  assert.ok(query.paths.includes("/var/www/html/app/code/Magenest/CheckOrder/Model/Order.php"))
+  assert.equal(query.terms.has("var"), false)
+  assert.equal(query.terms.has("www"), false)
+  assert.equal(query.terms.has("read"), true)
+  assert.equal(query.terms.has("write"), true)
+  assert.equal(query.terms.has("order"), true)
+})
+
+test("search boosts an absolute text path after sanitizing", () => {
+  const path = "/var/www/html/magento/app/code/Magenest/CheckOrder/Model/Order.php"
+  const query = buildQuery([userMessage(`inspect ${path}`)], new Map())
+  const index = createIndex([
+    chunk("one", path, "totally different words", 0),
+    chunk("two", "src/other.ts", "checkout discount", 1),
+  ])
+
+  const hits = search(index, query, 4, 0)
+  assert.equal(hits[0]?.chunk.id, "one")
+})
+
+test("buildQuery gates continuation-only messages", () => {
+  const query = buildQuery([userMessage("please carry out the nex phase")], new Map())
+
+  assert.equal(query.gated, true)
+  assert.deepEqual([...query.terms.keys()], ["phase"])
+  assert.deepEqual(search(createIndex([chunk("one", "src/a.ts", "phase delivery", 0)]), query, 4, 0), [])
+})
+
+test("buildQuery skips a continuation message when choosing the anchor", () => {
+  const messages = [
+    userMessage("fix the checkout discount"),
+    callMessage("call-1", "read", { path: "src/a.ts" }),
+    userMessage("please continue"),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages), 2)
+
+  assert.equal(query.gated, false)
+  assert.ok(query.terms.has("checkout"))
+  assert.ok(query.terms.has("discount"))
+  assert.equal(query.terms.has("continue"), false)
+})
+
+test("buildQuery skips injected background-result messages and their ids", () => {
+  const injected = userMessage(
+    '<background-result kind="shell" id="sh_24e5bef960017WDrvY2FJZ6PB3" state="completed" '
+      + 'command="cd /var/www/html/.worktrees/swa-ses_db1b02dddffeOL3PByYYrkSlag/bff && go run .">\n'
+      + 'command completed',
+  )
+  const messages = [
+    userMessage("fix the checkout discount"),
+    injected,
+    callMessage("call-1", "read", { path: "src/checkout.ts" }),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages), 2)
+
+  assert.equal(query.window.injected, 1)
+  assert.equal(query.terms.has("background"), false)
+  assert.equal(query.terms.has("completed"), false)
+  assert.equal(query.terms.has("command"), false)
+  assert.equal(query.terms.has("checkout"), true)
+  assert.ok(query.paths.includes("src/checkout.ts"))
+})
+
+test("tokenize keeps uppercase hash and ID runs whole", () => {
+  const digest = "A3E19B77E4C95470926AC69B6EE84F2A23EA584B496E5B5E29D3B0AE6081D2F4"
+
+  // A digit before an uppercase letter is not a camelCase boundary. Splitting
+  // it here produced `a3`, `a23`, `ac69`, `ae6081` terms that slipped past the
+  // opaque-term filter and showed up in the shadow query.
+  assert.deepEqual(tokenize(digest), [digest.toLowerCase()])
+  assert.deepEqual(tokenize("F3B4A47C"), ["f3b4a47c"])
+  assert.deepEqual(tokenize("applyDiscount v2Beta getElementById"), [
+    "apply", "discount", "v2", "beta", "get", "element", "id",
+  ])
+})
+
+test("buildQuery drops a long hash instead of querying its fragments", () => {
+  const digest = "A3E19B77E4C95470926AC69B6EE84F2A23EA584B496E5B5E29D3B0AE6081D2F4"
+  const query = buildQuery([userMessage(`AAB sha256 ${digest} round 5`)], new Map())
+
+  assert.equal(query.terms.has("round"), true)
+  assert.equal(query.terms.has("5"), false)
+  for (const fragment of ["a3", "a23", "a47", "ac69", "ae6081"]) {
+    assert.equal(query.terms.has(fragment), false, `unexpected fragment ${fragment}`)
+  }
+})
+
+test("buildQuery drops opaque identifiers and credential-like tokens", () => {
+  const query = buildQuery(
+    [userMessage("login abc12345 token 24fbcc527001f6 ticket SWA-594 checkout")],
+    new Map(),
+  )
+
+  assert.equal(query.terms.has("abc12345"), false)
+  assert.equal(query.terms.has("24fbcc527001f6"), false)
+  assert.equal(query.terms.has("594"), true)
+  assert.equal(query.terms.has("checkout"), true)
+})
+
+test("buildQuery counts each term once per message and caps its weight", () => {
+  const messages = [
+    userMessage("checkout discount"),
+    { role: "assistant", content: [{ type: "text", text: "checkout discount" }] },
+    userMessage("checkout discount"),
+    { role: "assistant", content: [{ type: "text", text: "checkout discount" }] },
+    userMessage("checkout discount"),
+  ]
+
+  const query = buildQuery(messages, new Map())
+
+  assert.equal(query.gated, false)
+  assert.equal(query.terms.get("checkout"), 6)
+})
+
+test("buildQuery always includes the most recent user message", () => {
+  const messages = [
+    userMessage("fix the checkout discount"),
+    callMessage("call-1", "read", { path: "src/a.ts" }),
+    callMessage("call-2", "read", { path: "src/b.ts" }),
+    callMessage("call-3", "read", { path: "src/c.ts" }),
+    callMessage("call-4", "read", { path: "src/d.ts" }),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages), 2)
+
+  assert.ok(query.terms.has("checkout"))
+  assert.equal(query.window.used, 3)
+  assert.ok(query.paths.includes("src/c.ts"))
+  assert.ok(query.paths.includes("src/d.ts"))
+})
+
+test("search caps chunks per source call", () => {
+  const chunks = [
+    chunk("a:0", "src/a.ts", "checkout discount", 0, "a"),
+    chunk("a:1", "src/a.ts", "checkout discount", 1, "a"),
+    chunk("a:2", "src/a.ts", "checkout discount", 2, "a"),
+    chunk("b:0", "src/b.ts", "checkout discount", 3, "b"),
+  ]
+  const index = createIndex(chunks)
+  const query = buildQuery([userMessage("checkout discount")], new Map())
+  const hits = search(index, query, 3, 0)
+
+  assert.deepEqual(hits.map((hit) => hit.chunk.id), ["b:0", "a:2", "a:1"])
+  assert.equal(hits.filter((hit) => hit.chunk.callId === "a").length, 2)
+})
+
+test("search returns nothing below the score threshold", () => {
+  const index = createIndex([chunk("one", "src/a.ts", "totally unrelated content", 0)])
+  const query = buildQuery([userMessage("checkout discount")], new Map())
+
+  assert.deepEqual(search(index, query, 4, 100), [])
+})
+
+test("trimState removes the oldest chunks", () => {
+  const state = createRetrievalState(undefined, 1)
+  state.chunks.push(
+    chunk("one", "a.ts", "a", 0),
+    chunk("two", "b.ts", "b", 1),
+    chunk("three", "c.ts", "c", 2),
+  )
+
+  assert.equal(trimState(state, 1, 1_000_000), 2)
+  assert.deepEqual(state.chunks.map((entry) => entry.id), ["three"])
+})
+
+test("shadowResult reports matched terms before higher-weight absent terms", () => {
+  const chunks = [chunk("one", "src/a.ts", "checkout discount logic", 0)]
+  const index = createIndex(chunks)
+  const terms = new Map<string, number>()
+  for (let number = 0; number < 12; number += 1) terms.set(`absent${number}`, 6)
+  terms.set("checkout", 1)
+  const query: RetrievalQuery = {
+    terms,
+    paths: [],
+    window: { scanned: 0, considered: 0, used: 0, toolOnly: 0, injected: 0 },
+    gated: false,
+  }
+
+  const shadow = shadowResult(query, index, search(index, query, 4, 0))
+
+  assert.equal(shadow.terms[0], "checkout")
+  assert.ok(!shadow.terms.includes("absent0"))
+})
+
+test("shadowResult reports selected chunks and totals", () => {
+  const chunks = [chunk("one", "src/a.ts", "checkout discount logic", 0)]
+  const index = createIndex(chunks)
+  const query = buildQuery([userMessage("checkout discount")], new Map())
+  const hits = search(index, query, 4, 0)
+  const shadow = shadowResult(query, index, hits)
+
+  assert.equal(shadow.mode, "shadow")
+  assert.equal(shadow.candidates, 1)
+  assert.equal(shadow.selected[0]?.id, "one")
+  assert.equal(shadow.wouldInjectTokens, 20)
+})

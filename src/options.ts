@@ -1,0 +1,178 @@
+import type { ContextMode, LogLevel, Options, ReasoningTrimMode, RetrievalMode } from "./types.js"
+
+const DEFAULT_PROTECTED_TOOLS = Object.freeze([
+  "task",
+  "subagent",
+  "skill",
+  "todowrite",
+  "todoread",
+  "question",
+  "compress",
+  "batch",
+  "plan_enter",
+  "plan_exit",
+  "write",
+  "edit",
+])
+
+const DEFAULT_DEDUPE_TOOLS = Object.freeze(["read", "grep", "glob", "list"])
+
+export const DEFAULT_OPTIONS: Options = Object.freeze({
+  enabled: true,
+  mode: "enforce",
+  softCeiling: 150_000,
+  softCeilings: Object.freeze({}),
+  outputReserve: 16_384,
+  safetyTokens: 8_192,
+  keepRecentMessages: 8,
+  keepRecentTokens: 0,
+  minToolResultTokens: 200,
+  placeholderTokens: 64,
+  trimReasoning: "off",
+  maxRecentToolResultTokens: 0,
+  truncateToolResults: true,
+  deduplicate: true,
+  dedupeTools: DEFAULT_DEDUPE_TOOLS,
+  protectedTools: DEFAULT_PROTECTED_TOOLS,
+  protectedFilePatterns: Object.freeze([]),
+  retrievalMode: "off",
+  retrievalMaxChunks: 300,
+  retrievalMaxBytes: 1_000_000,
+  retrievalTopK: 4,
+  retrievalMinScore: 30,
+  retrievalExcludeCurrentPaths: true,
+  charsPerToken: 4,
+  fallbackContextWindow: 0,
+  logLevel: "error",
+  logMaxBytes: 10_000_000,
+})
+
+const LOG_LEVELS: readonly LogLevel[] = ["silent", "error", "info", "debug"]
+const MODES: readonly ContextMode[] = ["enforce", "observe"]
+const RETRIEVAL_MODES: readonly RetrievalMode[] = ["off", "shadow"]
+const REASONING_TRIM_MODES: readonly ReasoningTrimMode[] = ["off", "last-resort"]
+
+function boolean(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback
+}
+
+function trimmed(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const result = value.trim()
+  return result || undefined
+}
+
+function enumeration<T extends string>(value: unknown, choices: readonly T[], fallback: T): T {
+  return choices.find((choice) => choice === value) ?? fallback
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+/** Integer within a sane bound, or the fallback. */
+function integer(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
+    ? value
+    : fallback
+}
+
+/**
+ * A list of unique, non-empty strings. An explicit array is authoritative, so
+ * `[]` disables that rule set; a non-array falls back to the default.
+ */
+function stringList(value: unknown, fallback: readonly string[], max: number): readonly string[] {
+  if (!Array.isArray(value)) return fallback
+
+  const items = value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+
+  return Object.freeze([...new Set(items)].slice(0, max))
+}
+
+/** Finite decimal within a sane bound, or the fallback. */
+function decimal(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= min && value <= max
+    ? value
+    : fallback
+}
+
+/** Positive integer values keyed by trimmed name, bounded by entry count. */
+function positiveNumberMap(value: unknown, maxEntries: number): Readonly<Record<string, number>> {
+  const result: Record<string, number> = {}
+  for (const [rawKey, rawValue] of Object.entries(record(value))) {
+    const key = rawKey.trim()
+    if (!key) continue
+    const parsed = integer(rawValue, 0, 1, 2_000_000)
+    if (parsed <= 0) continue
+    result[key] = parsed
+    if (Object.keys(result).length >= maxEntries) break
+  }
+  return Object.freeze(result)
+}
+
+/** Resolve the soft ceiling for a model, preferring the most specific key. */
+export function softCeilingFor(
+  options: Pick<Options, "softCeiling" | "softCeilings">,
+  providerID: string,
+  modelID: string,
+): number {
+  return options.softCeilings[modelID]
+    ?? options.softCeilings[`${providerID}/${modelID}`]
+    ?? options.softCeiling
+}
+
+/** Narrow untrusted `ctx.options` into a complete, validated Options object. */
+export function parseOptions(raw: unknown): Options {
+  const input = record(raw)
+  const logFile = trimmed(input.logFile)
+  const maxOutputTokens = integer(input.maxOutputTokens, 0, 1, 1_000_000)
+
+  return {
+    enabled: boolean(input.enabled, DEFAULT_OPTIONS.enabled),
+    mode: enumeration(input.mode, MODES, DEFAULT_OPTIONS.mode),
+    softCeiling: integer(input.softCeiling, DEFAULT_OPTIONS.softCeiling, 1, 2_000_000),
+    softCeilings: positiveNumberMap(input.softCeilings, 100),
+    outputReserve: integer(input.outputReserve, DEFAULT_OPTIONS.outputReserve, 0, 1_000_000),
+    safetyTokens: integer(input.safetyTokens, DEFAULT_OPTIONS.safetyTokens, 0, 1_000_000),
+    keepRecentMessages: integer(input.keepRecentMessages, DEFAULT_OPTIONS.keepRecentMessages, 0, 1_000),
+    keepRecentTokens: integer(input.keepRecentTokens, DEFAULT_OPTIONS.keepRecentTokens, 0, 2_000_000),
+    minToolResultTokens: integer(input.minToolResultTokens, DEFAULT_OPTIONS.minToolResultTokens, 1, 100_000),
+    placeholderTokens: integer(input.placeholderTokens, DEFAULT_OPTIONS.placeholderTokens, 16, 4_000),
+    trimReasoning: enumeration(input.trimReasoning, REASONING_TRIM_MODES, DEFAULT_OPTIONS.trimReasoning),
+    maxRecentToolResultTokens: integer(
+      input.maxRecentToolResultTokens,
+      DEFAULT_OPTIONS.maxRecentToolResultTokens,
+      0,
+      2_000_000,
+    ),
+    truncateToolResults: boolean(input.truncateToolResults, DEFAULT_OPTIONS.truncateToolResults),
+    deduplicate: boolean(input.deduplicate, DEFAULT_OPTIONS.deduplicate),
+    dedupeTools: stringList(input.dedupeTools, DEFAULT_OPTIONS.dedupeTools, 100),
+    protectedTools: stringList(input.protectedTools, DEFAULT_OPTIONS.protectedTools, 100),
+    protectedFilePatterns: stringList(
+      input.protectedFilePatterns,
+      DEFAULT_OPTIONS.protectedFilePatterns,
+      100,
+    ),
+    retrievalMode: enumeration(input.retrievalMode, RETRIEVAL_MODES, DEFAULT_OPTIONS.retrievalMode),
+    retrievalMaxChunks: integer(input.retrievalMaxChunks, DEFAULT_OPTIONS.retrievalMaxChunks, 0, 10_000),
+    retrievalMaxBytes: integer(input.retrievalMaxBytes, DEFAULT_OPTIONS.retrievalMaxBytes, 0, 50_000_000),
+    retrievalTopK: integer(input.retrievalTopK, DEFAULT_OPTIONS.retrievalTopK, 1, 20),
+    retrievalMinScore: decimal(input.retrievalMinScore, DEFAULT_OPTIONS.retrievalMinScore, 0, 100),
+    retrievalExcludeCurrentPaths: boolean(
+      input.retrievalExcludeCurrentPaths,
+      DEFAULT_OPTIONS.retrievalExcludeCurrentPaths,
+    ),
+    charsPerToken: decimal(input.charsPerToken, DEFAULT_OPTIONS.charsPerToken, 1, 20),
+    fallbackContextWindow: integer(input.fallbackContextWindow, DEFAULT_OPTIONS.fallbackContextWindow, 0, 10_000_000),
+    logLevel: enumeration(input.logLevel, LOG_LEVELS, DEFAULT_OPTIONS.logLevel),
+    logMaxBytes: integer(input.logMaxBytes, DEFAULT_OPTIONS.logMaxBytes, 0, 100_000_000),
+    ...(maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+    ...(logFile ? { logFile } : {}),
+  }
+}

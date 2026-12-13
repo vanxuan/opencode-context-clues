@@ -1,0 +1,624 @@
+import { Plugin } from "@opencode/plugin"
+import { randomUUID } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import {
+  breakdown,
+  diagnose,
+  estimateMessages,
+  estimateSystem,
+  estimateTools,
+  fitContext,
+  rotDiagnostics,
+  type BudgetBreakdown,
+  type BudgetDiagnostics,
+  type ReasoningSkipCounts,
+  type RotDiagnostic,
+} from "./budget.js"
+import { compositeLogger, consoleLogger, fileLogger, withContext } from "./logger.js"
+import type { SessionLedger } from "./ledger.js"
+import { createLedgerStore, hydrateLedger } from "./ledger-store.js"
+import { parseOptions, softCeilingFor } from "./options.js"
+import { isLongEpisode, trackOverBudget, type OverEpisode } from "./episodes.js"
+import { getFilePaths, indexToolCalls } from "./protect.js"
+import {
+  buildQuery,
+  captureChunks,
+  createIndex,
+  currentToolPaths,
+  search,
+  shadowResult,
+  type RetrievalShadow,
+  type RetrievalState,
+} from "./retrieval.js"
+import { createRetrievalStore, hydrateRetrieval } from "./retrieval-store.js"
+import { resolveProjectOptions } from "./settings.js"
+import type {
+  Logger,
+  Options,
+  PluginContext,
+  Registration,
+  SessionContextEvent,
+} from "./types.js"
+
+export {
+  breakdown,
+  diagnose,
+  estimateMessages,
+  estimateSystem,
+  estimateTokens,
+  estimateTools,
+  fitContext,
+  protectedFromIndex,
+  rotDiagnostics,
+  type BudgetBreakdown,
+  type BudgetDiagnostics,
+  type ResultDiagnostic,
+  type ReasoningSkipCounts,
+  type RewrittenIds,
+  type RotAge,
+  type RotDiagnostic,
+  type RotDuplicates,
+  type RotSuperseded,
+} from "./budget.js"
+export { compositeLogger, consoleLogger, fileLogger, rotateLogFile, silentLogger, withContext } from "./logger.js"
+export { firstToolCallId, ledgerFor, type LedgerRewrite, type SessionLedger } from "./ledger.js"
+export {
+  createLedgerStore,
+  hydrateLedger,
+  LEDGER_VERSION,
+  ledgerKey,
+  parseLedger,
+  serializeLedger,
+  type LedgerStore,
+} from "./ledger-store.js"
+export {
+  buildQuery,
+  captureChunks,
+  chunkText,
+  createIndex,
+  createRetrievalState,
+  currentToolPaths,
+  normalizePath,
+  RETRIEVAL_KEY_PREFIX,
+  RETRIEVAL_VERSION,
+  search,
+  shadowResult,
+  tokenize,
+  trimState,
+  type RetrievalCapture,
+  type RetrievalChunk,
+  type RetrievalHit,
+  type RetrievalIndex,
+  type RetrievalLimits,
+  type RetrievalQuery,
+  type RetrievalShadow,
+  type RetrievalState,
+} from "./retrieval.js"
+export {
+  createRetrievalStore,
+  hydrateRetrieval,
+  parseRetrieval,
+  retrievalKey,
+  serializeRetrieval,
+  type RetrievalStore,
+} from "./retrieval-store.js"
+export { DEFAULT_OPTIONS, parseOptions, softCeilingFor } from "./options.js"
+export { trackOverBudget, type OverEpisode, type OverEpisodeUpdate } from "./episodes.js"
+export {
+  getFilePaths,
+  indexToolCalls,
+  isToolCallProtected,
+  matchesGlob,
+  matchesPath,
+  matchesToolName,
+  stableSignature,
+} from "./protect.js"
+export { resolveProjectOptions } from "./settings.js"
+export type {
+  ContextMode,
+  LogLevel,
+  Logger,
+  Options,
+  PluginContext,
+  PluginStorage,
+  ProtectionRules,
+  ReasoningTrimMode,
+  Registration,
+  RetrievalMode,
+  SessionContextEvent,
+  ToolCallInfo,
+  ToolCallPart,
+} from "./types.js"
+
+function buildLogger(options: Options): Logger {
+  return options.logFile
+    ? compositeLogger(
+        consoleLogger(options.logLevel),
+        fileLogger(options.logLevel, options.logFile, options.logMaxBytes),
+      )
+    : consoleLogger(options.logLevel)
+}
+
+/** Best-effort package version, so a log line identifies the loaded build. */
+async function pluginVersion(): Promise<string | undefined> {
+  try {
+    const raw = await readFile(new URL("../package.json", import.meta.url), "utf8")
+    const parsed = JSON.parse(raw) as { version?: unknown }
+    return typeof parsed.version === "string" ? parsed.version : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function contextWindow(
+  event: SessionContextEvent,
+  ctx: PluginContext,
+  options: Options,
+  logger: Logger,
+  cache: Map<string, number>,
+): Promise<number | undefined> {
+  const key = `${event.model.providerID}/${event.model.id}`
+  const cached = cache.get(key)
+  if (cached !== undefined) return cached
+
+  let model: { limit?: { input?: number; context?: number } } | undefined
+  try {
+    const result = await ctx.model.list({ location: { directory: ctx.location.directory } })
+    model = result.data?.find(
+      (candidate) =>
+        candidate.providerID === event.model.providerID &&
+        (candidate.id === event.model.id || candidate.modelID === event.model.id),
+    )
+    if (!model) {
+      logger.debug("model not found in registry; using fallback", {
+        providerID: event.model.providerID,
+        modelID: event.model.id,
+      })
+    }
+  } catch (error) {
+    logger.debug("failed to list models; using fallback", {
+      providerID: event.model.providerID,
+      modelID: event.model.id,
+      error: String(error),
+    })
+  }
+
+  const configured = model?.limit?.input ?? model?.limit?.context
+  const value = typeof configured === "number" && configured > 0
+    ? configured
+    : options.fallbackContextWindow > 0
+      ? options.fallbackContextWindow
+      : undefined
+
+  if (value !== undefined) cache.set(key, value)
+  return value
+}
+
+export default Plugin.define({
+  id: "context-clues",
+
+  async setup(rawCtx) {
+    const ctx = rawCtx as unknown as PluginContext
+    const bootstrapOptions = parseOptions(ctx.options)
+    const bootstrapLogger = buildLogger(bootstrapOptions)
+    const options = await resolveProjectOptions(
+      ctx.options,
+      ctx.location.project.canonical,
+      bootstrapLogger,
+    )
+    const setupId = randomUUID().slice(0, 8)
+    const startedAt = Date.now()
+    const logger = withContext(buildLogger(options), {
+      pid: process.pid,
+      workspace: ctx.location.directory,
+      projectID: ctx.location.project.id,
+      setupId,
+    })
+    if (!options.enabled) {
+      logger.info("disabled by options")
+      return
+    }
+
+    const version = await pluginVersion()
+    const registrations: Registration[] = []
+    const modelLimits = new Map<string, number>()
+    const ledgers = new Map<string, SessionLedger>()
+    const hydrated = new Set<string>()
+    const overEpisodes = new Map<string, OverEpisode>()
+    const ledgerStore = createLedgerStore(ctx.storage, logger)
+    const retrievalStates = new Map<string, RetrievalState>()
+    const retrievalHydrated = new Set<string>()
+    const retrievalStore = createRetrievalStore(ctx.storage, logger)
+    // Capture only exists to feed the debug shadow line in phase 1.
+    const retrievalActive = options.retrievalMode === "shadow" && options.logLevel === "debug"
+
+    const contextHook = async (event: SessionContextEvent): Promise<void> => {
+      try {
+        const input = await contextWindow(event, ctx, options, logger, modelLimits)
+        if (!input) {
+          logger.debug("no model context limit; skipping budget", {
+            sessionID: event.sessionID,
+            providerID: event.model.providerID,
+            modelID: event.model.id,
+          })
+          return
+        }
+
+        const hardCeiling = input - options.outputReserve - options.safetyTokens
+        const selectedSoftCeiling = softCeilingFor(options, event.model.providerID, event.model.id)
+        const ceiling = Math.min(selectedSoftCeiling, hardCeiling)
+        if (ceiling <= 0) {
+          logger.warn("context ceiling is not positive; check output and safety reserves", {
+            sessionID: event.sessionID,
+            input,
+            softCeiling: selectedSoftCeiling,
+            outputReserve: options.outputReserve,
+            safetyTokens: options.safetyTokens,
+          })
+          return
+        }
+
+        const fixed = estimateSystem(event.system, options.charsPerToken)
+          + estimateTools(event.tools, options.charsPerToken)
+        const available = ceiling - fixed
+        if (available <= 0) {
+          logger.warn("fixed system and tool definitions exceed the context ceiling", {
+            sessionID: event.sessionID,
+            ceiling,
+            fixed,
+          })
+          return
+        }
+
+        const softAvailable = selectedSoftCeiling - fixed
+        const hardAvailable = hardCeiling - fixed
+        const ceilingKind: "soft" | "hard" = hardAvailable <= softAvailable ? "hard" : "soft"
+
+        const beforeTokens = estimateMessages(event.messages, options.charsPerToken)
+        let afterTokens = beforeTokens
+        let truncated = 0
+        let deduplicated = 0
+        let reasoningTrimmed = 0
+        let reasoningEligible = 0
+        let reasoningSkipped = 0
+        let reasoningSkipReasons: ReasoningSkipCounts | undefined
+        let recentCapped = 0
+        let reshrunk = 0
+        let reapplied = 0
+        let ledgerSize = 0
+        let protectedFrom = 0
+        let residual: BudgetBreakdown | undefined
+        let diagnostics: BudgetDiagnostics | undefined
+        let rot: RotDiagnostic | undefined
+        let retrievalShadow: RetrievalShadow | undefined
+        let overBudget = beforeTokens > available
+
+        if (options.mode === "enforce") {
+          const ledger = await hydrateLedger(
+            ledgerStore,
+            ledgers,
+            hydrated,
+            event.sessionID,
+            event.messages,
+          )
+          const toolCalls = indexToolCalls(event.messages)
+          const retrieval = retrievalActive
+            ? await hydrateRetrieval(
+                retrievalStore,
+                retrievalStates,
+                retrievalHydrated,
+                event.sessionID,
+                event.messages,
+                options.retrievalMaxChunks,
+                options.retrievalMaxBytes,
+              )
+            : undefined
+          let retrievalDirty = false
+          const result = fitContext({
+            messages: event.messages,
+            availableTokens: available,
+            keepRecentMessages: options.keepRecentMessages,
+            keepRecentTokens: options.keepRecentTokens,
+            minToolResultTokens: options.minToolResultTokens,
+            placeholderTokens: options.placeholderTokens,
+            trimReasoning: options.trimReasoning,
+            maxRecentToolResultTokens: options.maxRecentToolResultTokens,
+            charsPerToken: options.charsPerToken,
+            truncateToolResults: options.truncateToolResults,
+            deduplicate: options.deduplicate,
+            dedupeTools: options.dedupeTools,
+            protection: {
+              tools: options.protectedTools,
+              files: options.protectedFilePatterns,
+            },
+            toolCalls,
+            ledger: ledger.rewrites,
+            onRewrite: retrieval
+              ? (part, originalText, kind) => {
+                  if (kind !== "truncated") return
+                  const call = toolCalls.get(part.id)
+                  const captured = captureChunks(
+                    retrieval,
+                    {
+                      callId: part.id,
+                      tool: part.name,
+                      paths: getFilePaths(part.name, call?.input),
+                      text: originalText,
+                    },
+                    {
+                      maxChunks: options.retrievalMaxChunks,
+                      maxBytes: options.retrievalMaxBytes,
+                      charsPerToken: options.charsPerToken,
+                    },
+                  )
+                  if (captured.added > 0) retrievalDirty = true
+                }
+              : undefined,
+          })
+          afterTokens = result.afterTokens
+          truncated = result.truncated
+          deduplicated = result.deduplicated
+          reasoningTrimmed = result.reasoningTrimmed
+          reasoningEligible = result.reasoningEligible
+          reasoningSkipped = result.reasoningSkipped
+          reasoningSkipReasons = result.reasoningSkipReasons
+          recentCapped = result.recentCapped
+          reshrunk = result.reshrunk
+          reapplied = result.reapplied
+          ledgerSize = ledger.rewrites.size
+          protectedFrom = result.protectedFrom
+          overBudget = result.overBudget
+          residual = breakdown(
+            event.messages,
+            protectedFrom,
+            options.charsPerToken,
+            options.truncateToolResults ? ledger.rewrites : undefined,
+          )
+
+          if (options.logLevel === "debug") {
+            diagnostics = diagnose(
+              event.messages,
+              protectedFrom,
+              options.charsPerToken,
+              toolCalls,
+              { tools: options.protectedTools, files: options.protectedFilePatterns },
+              options.truncateToolResults ? ledger.rewrites : undefined,
+            )
+            rot = rotDiagnostics(
+              event.messages,
+              options.charsPerToken,
+              toolCalls,
+              options.truncateToolResults ? ledger.rewrites : undefined,
+              options.dedupeTools,
+            )
+          }
+
+          if (retrieval && retrievalDirty) retrievalStore.save(event.sessionID, retrieval)
+
+          if (retrieval && options.retrievalMode === "shadow") {
+            const query = buildQuery(event.messages, toolCalls)
+            const index = createIndex(retrieval.chunks)
+            const excludePaths = options.retrievalExcludeCurrentPaths
+              ? currentToolPaths(event.messages, toolCalls)
+              : []
+            const hits = search(
+              index,
+              query,
+              options.retrievalTopK,
+              options.retrievalMinScore,
+              undefined,
+              excludePaths,
+            )
+            retrievalShadow = shadowResult(query, index, hits)
+          }
+
+          if (result.truncated > 0 || result.deduplicated > 0 || result.recentCapped > 0 || result.reshrunk > 0) {
+            ledgerStore.save(event.sessionID, ledger)
+          }
+
+          if (options.maxOutputTokens !== undefined) {
+            const current = event.options.maxTokens
+            event.options.maxTokens = typeof current === "number"
+              ? Math.min(current, options.maxOutputTokens)
+              : options.maxOutputTokens
+          }
+        }
+
+        const totalTokens = fixed + afterTokens
+        const excessTokens = Math.max(0, totalTokens - ceiling)
+        const reasoningTrim = reasoningEligible > 0 || reasoningSkipped > 0
+          ? {
+              reasoningTrim: {
+                eligible: reasoningEligible,
+                skipped: reasoningSkipped,
+                ...(reasoningSkipped > 0 && reasoningSkipReasons
+                  ? { skippedReasons: reasoningSkipReasons }
+                  : {}),
+              },
+            }
+          : {}
+
+        const details = {
+          sessionID: event.sessionID,
+          providerID: event.model.providerID,
+          modelID: event.model.id,
+          input,
+          ceiling,
+          ceilingKind,
+          softCeiling: selectedSoftCeiling,
+          fixed,
+          available,
+          beforeTokens,
+          afterTokens,
+          totalTokens,
+          excessTokens,
+          overBudget,
+          truncated,
+          deduplicated,
+          reasoningTrimmed,
+          ...reasoningTrim,
+          recentCapped,
+          reshrunk,
+          reapplied,
+          ledgerSize,
+          protectedFrom,
+          messages: event.messages.length,
+          systemParts: event.system.length,
+          toolCount: event.tools ? Object.keys(event.tools).length : 0,
+          ...(residual ? { residual } : {}),
+          ...(diagnostics ? { diagnostics } : {}),
+          ...(rot ? { rot } : {}),
+          ...(retrievalShadow ? { retrieval: retrievalShadow } : {}),
+        }
+
+        if (truncated > 0 || deduplicated > 0 || reshrunk > 0) logger.info("tightened old tool results", details)
+        else if (reasoningTrimmed > 0 || recentCapped > 0) logger.info("tightened context", details)
+        else logger.debug("context budget checked", details)
+
+        const episode = trackOverBudget(
+          overEpisodes,
+          event.sessionID,
+          overBudget,
+          Date.now(),
+          25,
+          { totalTokens, excessTokens },
+        )
+        if (episode?.kind === "recovered") {
+          logger.info("context back under the ceiling", {
+            sessionID: event.sessionID,
+            providerID: event.model.providerID,
+            modelID: event.model.id,
+            totalTokens,
+            ceiling,
+            overCalls: episode.calls,
+            overSeconds: episode.seconds,
+            ...(episode.lastTotalTokens !== undefined ? { lastOverTokens: episode.lastTotalTokens } : {}),
+            ...(episode.lastExcessTokens !== undefined ? { lastOverExcess: episode.lastExcessTokens } : {}),
+          })
+        } else if (episode) {
+          const longEpisode = isLongEpisode(episode.calls, episode.seconds)
+          const message = ceilingKind === "hard"
+            ? "context over the hard ceiling; compact at the next task boundary"
+            : "context over the soft ceiling; compact at the next task boundary"
+          const overDetails = {
+            sessionID: event.sessionID,
+            providerID: event.model.providerID,
+            modelID: event.model.id,
+            input,
+            ceiling,
+            ceilingKind,
+            softCeiling: selectedSoftCeiling,
+            fixed,
+            available,
+            beforeTokens,
+            afterTokens,
+            totalTokens,
+            excessTokens,
+            truncated,
+            deduplicated,
+            reasoningTrimmed,
+            ...reasoningTrim,
+            recentCapped,
+            reshrunk,
+            reapplied,
+            ledgerSize,
+            messages: event.messages.length,
+            overCalls: episode.calls,
+            overSeconds: episode.seconds,
+            ...(longEpisode
+              ? { longEpisode: true, hint: "start a new session or compact manually" }
+              : {}),
+            ...(episode.lastTotalTokens !== undefined
+              ? { lastOverTokens: episode.lastTotalTokens }
+              : {}),
+            ...(episode.lastExcessTokens !== undefined
+              ? { lastOverExcess: episode.lastExcessTokens }
+              : {}),
+            ...(residual ? { residual } : {}),
+          }
+          if (ceilingKind === "hard" || longEpisode) logger.warn(message, overDetails)
+          else logger.info(message, overDetails)
+        }
+      } catch (error) {
+        // A context hook must never break a model call.
+        logger.error("context budget hook failed", {
+          sessionID: event.sessionID,
+          error: String(error),
+        })
+      }
+    }
+
+    try {
+      registrations.push(await ctx.session.hook("context", contextHook))
+    } catch (error) {
+      logger.error("failed to register context hook", { error: String(error) })
+      return
+    }
+
+    logger.info("enabled", {
+      ...(version ? { version } : {}),
+      projectID: ctx.location.project.id,
+      directory: ctx.location.directory,
+      mode: options.mode,
+      softCeiling: options.softCeiling,
+      softCeilings: options.softCeilings,
+      charsPerToken: options.charsPerToken,
+      outputReserve: options.outputReserve,
+      safetyTokens: options.safetyTokens,
+      keepRecentMessages: options.keepRecentMessages,
+      keepRecentTokens: options.keepRecentTokens,
+      minToolResultTokens: options.minToolResultTokens,
+      placeholderTokens: options.placeholderTokens,
+      trimReasoning: options.trimReasoning,
+      maxRecentToolResultTokens: options.maxRecentToolResultTokens,
+      truncateToolResults: options.truncateToolResults,
+      deduplicate: options.deduplicate,
+      dedupeTools: options.dedupeTools,
+      protectedTools: options.protectedTools.length,
+      protectedFilePatterns: options.protectedFilePatterns.length,
+      retrievalMode: options.retrievalMode,
+      retrievalTopK: options.retrievalTopK,
+      retrievalMinScore: options.retrievalMinScore,
+      retrievalMaxChunks: options.retrievalMaxChunks,
+      retrievalMaxBytes: options.retrievalMaxBytes,
+      retrievalExcludeCurrentPaths: options.retrievalExcludeCurrentPaths,
+      logLevel: options.logLevel,
+      ...(options.logFile ? { logFile: options.logFile } : {}),
+      logMaxBytes: options.logMaxBytes,
+      storage: ctx.storage !== undefined,
+    })
+
+    return async () => {
+      for (const [sessionID, episode] of overEpisodes) {
+        const overSeconds = Math.max(0, Math.round((Date.now() - episode.since) / 1000))
+        const longEpisode = isLongEpisode(episode.calls, overSeconds)
+        logger.warn("context over the ceiling at shutdown", {
+          sessionID,
+          overCalls: episode.calls,
+          overSeconds,
+          ...(longEpisode ? { longEpisode: true } : {}),
+          hint: "start a new session or compact manually",
+          ...(episode.lastTotal !== undefined ? { lastOverTokens: episode.lastTotal } : {}),
+          ...(episode.lastExcess !== undefined ? { lastOverExcess: episode.lastExcess } : {}),
+        })
+      }
+      ledgers.clear()
+      hydrated.clear()
+      overEpisodes.clear()
+      retrievalStates.clear()
+      retrievalHydrated.clear()
+      for (const registration of registrations.reverse()) {
+        try {
+          await registration.dispose()
+        } catch (error) {
+          logger.error("failed to dispose registration", { error: String(error) })
+        }
+      }
+      logger.info("disabled", {
+        ...(version ? { version } : {}),
+        registrations: registrations.length,
+        lifetimeMs: Date.now() - startedAt,
+      })
+    }
+  },
+})

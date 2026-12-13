@@ -1,0 +1,217 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { DEFAULT_OPTIONS, parseOptions, softCeilingFor } from "../src/options.js"
+
+test("parseOptions returns defaults for absent or malformed input", () => {
+  assert.deepEqual(parseOptions(undefined), DEFAULT_OPTIONS)
+  assert.deepEqual(parseOptions(null), DEFAULT_OPTIONS)
+  assert.deepEqual(parseOptions([]), DEFAULT_OPTIONS)
+  assert.deepEqual(parseOptions("nope"), DEFAULT_OPTIONS)
+})
+
+test("parseOptions keeps valid values", () => {
+  const parsed = parseOptions({
+    enabled: false,
+    mode: "observe",
+    softCeiling: 120_000,
+    softCeilings: { "deepseek-v4.1-flash": 200_000, "opencode-go/kimi-k3": 180_000 },
+    outputReserve: 8_000,
+    safetyTokens: 4_000,
+    keepRecentMessages: 4,
+    keepRecentTokens: 45_000,
+    minToolResultTokens: 100,
+    placeholderTokens: 80,
+    trimReasoning: "last-resort",
+    maxRecentToolResultTokens: 50_000,
+    truncateToolResults: false,
+    deduplicate: false,
+    dedupeTools: [" read ", "", "read", "glob"],
+    protectedTools: ["task", 5, "skill"],
+    protectedFilePatterns: ["**/*.md"],
+    retrievalMode: "shadow",
+    retrievalMaxChunks: 250,
+    retrievalMaxBytes: 500_000,
+    retrievalTopK: 3,
+    retrievalMinScore: 2,
+    retrievalExcludeCurrentPaths: false,
+    maxOutputTokens: 8_192,
+    charsPerToken: 3.5,
+    fallbackContextWindow: 200_000,
+    logLevel: "debug",
+    logFile: " /tmp/context-clues.log ",
+    logMaxBytes: 5_000_000,
+  })
+
+  assert.deepEqual(parsed, {
+    enabled: false,
+    mode: "observe",
+    softCeiling: 120_000,
+    softCeilings: { "deepseek-v4.1-flash": 200_000, "opencode-go/kimi-k3": 180_000 },
+    outputReserve: 8_000,
+    safetyTokens: 4_000,
+    keepRecentMessages: 4,
+    keepRecentTokens: 45_000,
+    minToolResultTokens: 100,
+    placeholderTokens: 80,
+    trimReasoning: "last-resort",
+    maxRecentToolResultTokens: 50_000,
+    truncateToolResults: false,
+    deduplicate: false,
+    dedupeTools: ["read", "glob"],
+    protectedTools: ["task", "skill"],
+    protectedFilePatterns: ["**/*.md"],
+    retrievalMode: "shadow",
+    retrievalMaxChunks: 250,
+    retrievalMaxBytes: 500_000,
+    retrievalTopK: 3,
+    retrievalMinScore: 2,
+    retrievalExcludeCurrentPaths: false,
+    maxOutputTokens: 8_192,
+    charsPerToken: 3.5,
+    fallbackContextWindow: 200_000,
+    logLevel: "debug",
+    logFile: "/tmp/context-clues.log",
+    logMaxBytes: 5_000_000,
+  })
+})
+
+test("parseOptions falls back field by field on invalid values", () => {
+  const parsed = parseOptions({
+    enabled: "yes",
+    mode: "sometimes",
+    softCeiling: 0,
+    softCeilings: "nope",
+    outputReserve: -1,
+    safetyTokens: "many",
+    keepRecentMessages: -1,
+    keepRecentTokens: -1,
+    minToolResultTokens: 0,
+    placeholderTokens: 0,
+    trimReasoning: "always",
+    maxRecentToolResultTokens: -1,
+    truncateToolResults: 1,
+    deduplicate: "no",
+    dedupeTools: "read",
+    protectedTools: {},
+    protectedFilePatterns: 5,
+    retrievalMode: "inject",
+    retrievalMaxChunks: -1,
+    retrievalMaxBytes: "many",
+    retrievalTopK: 0,
+    retrievalMinScore: -1,
+    retrievalExcludeCurrentPaths: "yes",
+    maxOutputTokens: 0,
+    charsPerToken: 0,
+    fallbackContextWindow: -1,
+    logLevel: "verbose",
+    logFile: 5,
+    logMaxBytes: -1,
+  })
+
+  assert.equal(parsed.enabled, DEFAULT_OPTIONS.enabled)
+  assert.equal(parsed.mode, DEFAULT_OPTIONS.mode)
+  assert.equal(parsed.softCeiling, DEFAULT_OPTIONS.softCeiling)
+  assert.deepEqual(parsed.softCeilings, DEFAULT_OPTIONS.softCeilings)
+  assert.equal(parsed.outputReserve, DEFAULT_OPTIONS.outputReserve)
+  assert.equal(parsed.safetyTokens, DEFAULT_OPTIONS.safetyTokens)
+  assert.equal(parsed.keepRecentMessages, DEFAULT_OPTIONS.keepRecentMessages)
+  assert.equal(parsed.keepRecentTokens, DEFAULT_OPTIONS.keepRecentTokens)
+  assert.equal(parsed.minToolResultTokens, DEFAULT_OPTIONS.minToolResultTokens)
+  assert.equal(parsed.placeholderTokens, DEFAULT_OPTIONS.placeholderTokens)
+  assert.equal(parsed.trimReasoning, DEFAULT_OPTIONS.trimReasoning)
+  assert.equal(parsed.maxRecentToolResultTokens, DEFAULT_OPTIONS.maxRecentToolResultTokens)
+  assert.equal(parsed.truncateToolResults, DEFAULT_OPTIONS.truncateToolResults)
+  assert.equal(parsed.deduplicate, DEFAULT_OPTIONS.deduplicate)
+  assert.deepEqual(parsed.dedupeTools, DEFAULT_OPTIONS.dedupeTools)
+  assert.deepEqual(parsed.protectedTools, DEFAULT_OPTIONS.protectedTools)
+  assert.deepEqual(parsed.protectedFilePatterns, DEFAULT_OPTIONS.protectedFilePatterns)
+  assert.equal(parsed.retrievalMode, DEFAULT_OPTIONS.retrievalMode)
+  assert.equal(parsed.retrievalMaxChunks, DEFAULT_OPTIONS.retrievalMaxChunks)
+  assert.equal(parsed.retrievalMaxBytes, DEFAULT_OPTIONS.retrievalMaxBytes)
+  assert.equal(parsed.retrievalTopK, DEFAULT_OPTIONS.retrievalTopK)
+  assert.equal(parsed.retrievalMinScore, DEFAULT_OPTIONS.retrievalMinScore)
+  assert.equal(parsed.retrievalExcludeCurrentPaths, DEFAULT_OPTIONS.retrievalExcludeCurrentPaths)
+  assert.equal(parsed.maxOutputTokens, undefined)
+  assert.equal(parsed.charsPerToken, DEFAULT_OPTIONS.charsPerToken)
+  assert.equal(parsed.fallbackContextWindow, DEFAULT_OPTIONS.fallbackContextWindow)
+  assert.equal(parsed.logLevel, DEFAULT_OPTIONS.logLevel)
+  assert.equal(parsed.logFile, undefined)
+  assert.equal(parsed.logMaxBytes, DEFAULT_OPTIONS.logMaxBytes)
+})
+
+test("parseOptions treats an explicit empty list as authoritative", () => {
+  const parsed = parseOptions({
+    dedupeTools: [],
+    protectedTools: [],
+    protectedFilePatterns: [],
+  })
+
+  assert.deepEqual(parsed.dedupeTools, [])
+  assert.deepEqual(parsed.protectedTools, [])
+  assert.deepEqual(parsed.protectedFilePatterns, [])
+  assert.equal(parseOptions({ protectedTools: ["", "  "] }).protectedTools.length, 0)
+})
+
+test("parseOptions accepts every mode and bounds numeric fields", () => {
+  for (const mode of ["enforce", "observe"] as const) {
+    assert.equal(parseOptions({ mode }).mode, mode)
+  }
+  for (const mode of ["off", "shadow"] as const) {
+    assert.equal(parseOptions({ retrievalMode: mode }).retrievalMode, mode)
+  }
+  for (const mode of ["off", "last-resort"] as const) {
+    assert.equal(parseOptions({ trimReasoning: mode }).trimReasoning, mode)
+  }
+  assert.equal(parseOptions({ softCeiling: 2_000_000 }).softCeiling, 2_000_000)
+  assert.equal(parseOptions({ softCeiling: 2_000_001 }).softCeiling, DEFAULT_OPTIONS.softCeiling)
+  assert.equal(parseOptions({ placeholderTokens: 16 }).placeholderTokens, 16)
+  assert.equal(parseOptions({ placeholderTokens: 4_000 }).placeholderTokens, 4_000)
+  assert.equal(parseOptions({ placeholderTokens: 4_001 }).placeholderTokens, DEFAULT_OPTIONS.placeholderTokens)
+  assert.equal(parseOptions({ maxRecentToolResultTokens: 0 }).maxRecentToolResultTokens, 0)
+  assert.equal(parseOptions({ maxRecentToolResultTokens: 2_000_000 }).maxRecentToolResultTokens, 2_000_000)
+  assert.equal(parseOptions({ logMaxBytes: 0 }).logMaxBytes, 0)
+  assert.equal(parseOptions({ keepRecentMessages: 1_000 }).keepRecentMessages, 1_000)
+  assert.equal(parseOptions({ keepRecentMessages: 1_001 }).keepRecentMessages, DEFAULT_OPTIONS.keepRecentMessages)
+  assert.equal(parseOptions({ keepRecentTokens: 0 }).keepRecentTokens, 0)
+  assert.equal(parseOptions({ keepRecentTokens: 60_000 }).keepRecentTokens, 60_000)
+  assert.equal(parseOptions({ keepRecentTokens: 2_000_001 }).keepRecentTokens, DEFAULT_OPTIONS.keepRecentTokens)
+  assert.equal(parseOptions({ charsPerToken: 20 }).charsPerToken, 20)
+  assert.equal(parseOptions({ charsPerToken: 20.1 }).charsPerToken, DEFAULT_OPTIONS.charsPerToken)
+  assert.equal(parseOptions({ retrievalMaxChunks: 0 }).retrievalMaxChunks, 0)
+  assert.equal(parseOptions({ retrievalMaxChunks: 10_001 }).retrievalMaxChunks, DEFAULT_OPTIONS.retrievalMaxChunks)
+  assert.equal(parseOptions({ retrievalMaxBytes: 0 }).retrievalMaxBytes, 0)
+  assert.equal(parseOptions({ retrievalTopK: 20 }).retrievalTopK, 20)
+  assert.equal(parseOptions({ retrievalTopK: 21 }).retrievalTopK, DEFAULT_OPTIONS.retrievalTopK)
+  assert.equal(parseOptions({ retrievalMinScore: 0 }).retrievalMinScore, 0)
+})
+
+test("parseOptions omits empty optional fields", () => {
+  const parsed = parseOptions({ logFile: "" })
+  assert.equal("logFile" in parsed, false)
+  assert.equal("maxOutputTokens" in parsed, false)
+})
+
+test("parseOptions ignores the removed settingsFile option", () => {
+  const parsed = parseOptions({ settingsFile: ".opencode/context-clues.json" })
+  assert.equal("settingsFile" in parsed, false)
+})
+
+test("softCeilingFor prefers the model id, then provider/model, then the global value", () => {
+  const options = parseOptions({
+    softCeiling: 150_000,
+    softCeilings: {
+      "deepseek-v4.1-flash": 200_000,
+      "opencode-go/kimi-k3": 180_000,
+      "  ": 999_999,
+      zero: 0,
+    },
+  })
+
+  assert.equal(softCeilingFor(options, "opencode-go", "deepseek-v4.1-flash"), 200_000)
+  assert.equal(softCeilingFor(options, "opencode-go", "kimi-k3"), 180_000)
+  assert.equal(softCeilingFor(options, "other", "unknown"), 150_000)
+  assert.deepEqual(options.softCeilings, {
+    "deepseek-v4.1-flash": 200_000,
+    "opencode-go/kimi-k3": 180_000,
+  })
+})

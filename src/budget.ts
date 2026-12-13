@@ -1,0 +1,1223 @@
+import { getFilePaths, isToolCallProtected, matchesToolName, stableSignature } from "./protect.js"
+import type { LedgerRewrite } from "./ledger.js"
+import type {
+  ProtectionRules,
+  ReasoningTrimMode,
+  RequestMessage,
+  ToolCallInfo,
+  ToolResultPart,
+  ToolResultValue,
+} from "./types.js"
+
+export interface FitContextInput {
+  readonly messages: readonly RequestMessage[]
+  readonly availableTokens: number
+  readonly keepRecentMessages: number
+  /**
+   * Token budget for the protected tail. `0` keeps the count-only behavior;
+   * a positive value caps the tail by both message count and tokens.
+   */
+  readonly keepRecentTokens?: number
+  readonly minToolResultTokens: number
+  /** Target size of a truncation placeholder, in estimated tokens. */
+  readonly placeholderTokens?: number
+  /**
+   * Replace old reasoning with a marker when no eligible old tool result
+   * remains. `off` (the default) leaves reasoning untouched.
+   */
+  readonly trimReasoning?: ReasoningTrimMode
+  /**
+   * Cap a protected-tail tool result when the request is still over budget.
+   * `0` or absent disables the pass.
+   */
+  readonly maxRecentToolResultTokens?: number
+  readonly charsPerToken: number
+  readonly truncateToolResults: boolean
+  /** Tool-call index for argument-aware protection and deduplication. */
+  readonly toolCalls?: ReadonlyMap<string, ToolCallInfo>
+  readonly protection?: ProtectionRules
+  /** Collapse identical calls before size truncation. Opt-in at this layer. */
+  readonly deduplicate?: boolean
+  /** Tool names or globs eligible for deduplication. */
+  readonly dedupeTools?: readonly string[]
+  /**
+   * Session ledger of committed rewrites. Entries are re-applied verbatim and
+   * new rewrites are appended; the set never shrinks except on compaction.
+   */
+  readonly ledger?: Map<string, LedgerRewrite>
+  /**
+   * Called with the original text before a result is replaced. Used by the
+   * retrieval capture layer; failures are swallowed so a diagnostic can never
+   * break the rewrite pass.
+   */
+  readonly onRewrite?: (part: ToolResultPart, originalText: string, kind: "truncated" | "duplicate") => void
+}
+
+export interface FitContextResult {
+  readonly beforeTokens: number
+  readonly afterTokens: number
+  readonly truncated: number
+  readonly deduplicated: number
+  /** Old reasoning parts replaced with a marker on this request. */
+  readonly reasoningTrimmed: number
+  /** Old reasoning parts the last-resort pass could safely replace. */
+  readonly reasoningEligible: number
+  /** Old reasoning parts skipped because they are signed, encrypted, or redacted. */
+  readonly reasoningSkipped: number
+  /** Why `reasoningSkipped` parts were refused, for tuning and log triage. */
+  readonly reasoningSkipReasons: ReasoningSkipCounts
+  /** Protected-tail tool results capped on this request. */
+  readonly recentCapped: number
+  /**
+   * Old committed placeholders compacted further on this request. This only
+   * happens when a protected-tail cap aged out of the tail but its larger
+   * ledger text still keeps the session over budget.
+   */
+  readonly reshrunk: number
+  /** Rewrites restored from the ledger on this request. */
+  readonly reapplied: number
+  /** Index where the protected tail starts; messages before it were eligible. */
+  readonly protectedFrom: number
+  readonly overBudget: boolean
+}
+
+/**
+ * Estimated token cost of the residual request, split by source. The numbers
+ * are approximations, but they sum to `estimateMessages` for the same request:
+ * structural overhead (message envelope, array and part keys) lands in `other`.
+ */
+export interface BudgetBreakdown {
+  readonly oldToolResults: number
+  readonly recentToolResults: number
+  readonly toolCallInputs: number
+  readonly assistantText: number
+  readonly userText: number
+  readonly reasoning: number
+  /** Tool results already replaced by a committed rewrite. */
+  readonly placeholders: number
+  readonly other: number
+}
+
+/**
+ * Estimate tokens without a tokenizer. It is deliberately conservative for
+ * mixed prose and code: string length divided by `charsPerToken`, plus small
+ * structural overhead. Cycles are ignored.
+ */
+export function estimateTokens(value: unknown, charsPerToken = 4): number {
+  const ratio = charsPerToken > 0 ? charsPerToken : 4
+  const seen = new WeakSet<object>()
+
+  const walk = (current: unknown, depth: number): number => {
+    if (typeof current === "string") return Math.ceil(current.length / ratio)
+    if (current === null || current === undefined) return 0
+    if (typeof current === "number" || typeof current === "boolean" || typeof current === "bigint") {
+      return 1
+    }
+    if (typeof current !== "object") return 0
+    if (depth > 20 || seen.has(current)) return 0
+
+    seen.add(current)
+    if (Array.isArray(current)) {
+      return 2 + current.reduce<number>((total, item) => total + walk(item, depth + 1), 0)
+    }
+
+    let total = 2
+    for (const [key, item] of Object.entries(current as Record<string, unknown>)) {
+      total += Math.ceil(key.length / ratio) + walk(item, depth + 1)
+    }
+    return total
+  }
+
+  return walk(value, 0)
+}
+
+export function estimateSystem(system: readonly unknown[], charsPerToken = 4): number {
+  return estimateTokens(system, charsPerToken)
+}
+
+export function estimateTools(tools: Record<string, unknown>, charsPerToken = 4): number {
+  return estimateTokens(tools, charsPerToken)
+}
+
+export function estimateMessages(messages: readonly RequestMessage[], charsPerToken = 4): number {
+  return messages.reduce((total, message) => total + 8 + estimateTokens(message.content, charsPerToken), 0)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+/** Enough of a set or map to ask whether a tool-call id was rewritten. */
+export interface RewrittenIds {
+  has(id: string): boolean
+}
+
+/**
+ * First index of the protected tail.
+ *
+ * With `keepRecentTokens <= 0` this is the historical count-only window. With a
+ * positive budget the tail is capped by both limits: the newest message always
+ * stays, so the trigger of the current turn is never rewritten, and older
+ * messages join only while `keepRecentMessages` and `keepRecentTokens` allow.
+ */
+export function protectedFromIndex(
+  messages: readonly RequestMessage[],
+  keepRecentMessages: number,
+  keepRecentTokens = 0,
+  charsPerToken = 4,
+): number {
+  const countLimit = Math.max(0, Math.floor(keepRecentMessages))
+
+  if (!(keepRecentTokens > 0)) {
+    return Math.max(0, messages.length - countLimit)
+  }
+  if (messages.length === 0) return 0
+
+  let index = messages.length - 1
+  let count = 1
+  let tokens = 8 + estimateTokens(messages[index]?.content, charsPerToken)
+
+  while (index > 0 && count < countLimit) {
+    const next = messages[index - 1]
+    if (!next) break
+    const nextTokens = 8 + estimateTokens(next.content, charsPerToken)
+    if (tokens + nextTokens > keepRecentTokens) break
+    index -= 1
+    count += 1
+    tokens += nextTokens
+  }
+
+  return index
+}
+
+/**
+ * Split the estimated request cost by source so an over-budget log can say
+ * where the residual lives. Structural overhead is folded into `other`, which
+ * makes the categories sum to `estimateMessages` for the same messages.
+ */
+export function breakdown(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  charsPerToken = 4,
+  rewritten?: RewrittenIds,
+): BudgetBreakdown {
+  let oldToolResults = 0
+  let recentToolResults = 0
+  let toolCallInputs = 0
+  let assistantText = 0
+  let userText = 0
+  let reasoning = 0
+  let placeholders = 0
+  let other = 0
+
+  messages.forEach((message, index) => {
+    const content = message.content
+    other += 8
+
+    if (!Array.isArray(content)) {
+      // User and assistant turns are plain strings in the OpenCode request
+      // shape. They are text payload, not structural overhead; treating them as
+      // `other` hid most of the user's prompt in the residual breakdown.
+      const tokens = estimateTokens(content, charsPerToken)
+      if (typeof content === "string") {
+        if (message.role === "user") userText += tokens
+        else if (message.role === "assistant") assistantText += tokens
+        else if (message.role === "tool") {
+          if (index >= protectedFrom) recentToolResults += tokens
+          else oldToolResults += tokens
+        } else other += tokens
+      } else {
+        other += tokens
+      }
+      return
+    }
+
+    other += 2
+
+    for (const part of content) {
+      const total = estimateTokens(part, charsPerToken)
+      if (!isRecord(part)) {
+        other += total
+        continue
+      }
+
+      if (part.type === "tool-result") {
+        const payload = estimateTokens(part.result, charsPerToken)
+        const id = part.id
+        if (typeof id === "string" && rewritten?.has(id)) placeholders += payload
+        else if (index >= protectedFrom) recentToolResults += payload
+        else oldToolResults += payload
+        other += total - payload
+        continue
+      }
+
+      if (part.type === "tool-call") {
+        const payload = estimateTokens(part.input, charsPerToken)
+        toolCallInputs += payload
+        other += total - payload
+        continue
+      }
+
+      if (part.type === "text") {
+        const payload = estimateTokens(part.text, charsPerToken)
+        if (message.role === "user") userText += payload
+        else assistantText += payload
+        other += total - payload
+        continue
+      }
+
+      if (part.type === "reasoning" || part.type === "thinking" || part.type === "redacted-reasoning") {
+        const payload = estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken)
+        reasoning += payload
+        other += total - payload
+        continue
+      }
+
+      other += total
+    }
+  })
+
+  return {
+    oldToolResults,
+    recentToolResults,
+    toolCallInputs,
+    assistantText,
+    userText,
+    reasoning,
+    placeholders,
+    other,
+  }
+}
+
+/** One tool result in the debug ranking. */
+export interface ResultDiagnostic {
+  readonly name: string
+  readonly id: string
+  readonly tokens: number
+  readonly recent: boolean
+  readonly rewritten: boolean
+  readonly protected: boolean
+  /** The truncation pass could rewrite this result on the next request. */
+  readonly eligible: boolean
+}
+
+/** A non-text part type that contributes to the residual `other` bucket. */
+export interface OtherPartGroup {
+  readonly type: string
+  readonly count: number
+  readonly tokens: number
+}
+
+/**
+ * Debug-only view of the request: counts plus the largest tool results, so a
+ * log reader can tune protection, deduplication, and the recent window without
+ * reconstructing the message list.
+ */
+export interface BudgetDiagnostics {
+  readonly messages: number
+  readonly protectedMessages: number
+  readonly results: number
+  readonly rewrittenResults: number
+  readonly protectedResults: number
+  readonly top: readonly ResultDiagnostic[]
+  /**
+   * Largest non-text part groups (images, files, step markers, and so on).
+   * These explain the payload side of the `other` residual; message and part
+   * envelopes are not included.
+   */
+  readonly otherParts: readonly OtherPartGroup[]
+  /**
+   * Structural cost of the message and part envelopes. After string content is
+   * attributed to its role, `envelope + otherPayload` equals the `other` field
+   * of `breakdown` for the same request.
+   */
+  readonly envelope: number
+  /** Total payload tokens in non-text parts, summed over every part group. */
+  readonly otherPayload: number
+}
+
+export function diagnose(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  charsPerToken: number,
+  toolCalls: ReadonlyMap<string, ToolCallInfo>,
+  protection: ProtectionRules | undefined,
+  rewritten: RewrittenIds | undefined,
+  limit = 5,
+): BudgetDiagnostics {
+  const candidates: ResultDiagnostic[] = []
+  const others = new Map<string, { count: number; tokens: number }>()
+  let results = 0
+  let rewrittenResults = 0
+  let protectedResults = 0
+  let envelope = 0
+
+  const addOther = (type: string, part: unknown): void => {
+    const entry = others.get(type) ?? { count: 0, tokens: 0 }
+    entry.count += 1
+    entry.tokens += estimateTokens(part, charsPerToken)
+    others.set(type, entry)
+  }
+
+  /** Payload inside a known part; `undefined` means the whole part is other. */
+  const payloadFor = (part: unknown): number | undefined => {
+    if (!isRecord(part)) return undefined
+    if (part.type === "tool-result") return estimateTokens(part.result, charsPerToken)
+    if (part.type === "tool-call") return estimateTokens(part.input, charsPerToken)
+    if (part.type === "text") return estimateTokens(part.text, charsPerToken)
+    if (part.type === "reasoning" || part.type === "thinking" || part.type === "redacted-reasoning") {
+      return estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken)
+    }
+    return undefined
+  }
+
+  messages.forEach((message, index) => {
+    envelope += 8
+    const content = message.content
+    if (!Array.isArray(content)) {
+      if (typeof content !== "string") envelope += estimateTokens(content, charsPerToken)
+      return
+    }
+    envelope += 2
+
+    for (const part of partsOf(content)) {
+      const total = estimateTokens(part, charsPerToken)
+      const payload = payloadFor(part)
+      if (payload !== undefined) envelope += Math.max(0, total - payload)
+
+      if (!isRecord(part)) {
+        addOther("(malformed)", part)
+        continue
+      }
+      const type = typeof part.type === "string" ? part.type : "(untyped)"
+      const knownTextPart = type === "tool-call"
+        || type === "text"
+        || type === "reasoning"
+        || type === "thinking"
+        || type === "redacted-reasoning"
+      if (type !== "tool-result") {
+        if (knownTextPart) continue
+        addOther(type, part)
+        continue
+      }
+      if (!isToolResultPart(part)) {
+        addOther(type, part)
+        continue
+      }
+
+      results += 1
+      const recent = index >= protectedFrom
+      const isRewritten = rewritten?.has(part.id) === true
+      const call = toolCalls.get(part.id)
+      const isProtected = isToolCallProtected(part.name, call?.input, protection, part.namespace)
+
+      if (isRewritten) rewrittenResults += 1
+      if (isProtected) protectedResults += 1
+
+      candidates.push({
+        name: part.name,
+        id: part.id,
+        tokens: estimateTokens(part.result, charsPerToken),
+        recent,
+        rewritten: isRewritten,
+        protected: isProtected,
+        eligible: !isRewritten && !isProtected && !recent,
+      })
+    }
+  })
+
+  candidates.sort((a, b) => b.tokens - a.tokens)
+  const otherParts = [...others.entries()]
+    .map(([type, entry]) => ({ type, count: entry.count, tokens: entry.tokens }))
+    .sort((a, b) => b.tokens - a.tokens)
+    .slice(0, Math.max(0, Math.floor(limit)))
+  const otherPayload = [...others.values()].reduce((sum, entry) => sum + entry.tokens, 0)
+
+  return {
+    messages: messages.length,
+    protectedMessages: Math.max(0, messages.length - protectedFrom),
+    results,
+    rewrittenResults,
+    protectedResults,
+    top: candidates.slice(0, Math.max(0, Math.floor(limit))),
+    otherParts,
+    envelope,
+    otherPayload,
+  }
+}
+
+/** Estimated tokens by distance from the tail, in messages. */
+export interface RotAge {
+  readonly last2: number
+  readonly last8: number
+  readonly older: number
+}
+
+export interface RotDuplicates {
+  readonly groups: number
+  readonly copies: number
+  readonly tokens: number
+  /** Groups whose tool is in `dedupeTools`, so the dedupe pass can collapse them. */
+  readonly dedupeGroups: number
+  readonly dedupeCopies: number
+  readonly dedupeTokens: number
+}
+
+export interface RotSuperseded {
+  readonly results: number
+  readonly tokens: number
+}
+
+/**
+ * Deterministic signs of context rot in the outgoing request: how much is old,
+ * how much is reasoning, how much has already been pruned, how much is a
+ * repeated call, and how many earlier reads a later read replaced.
+ */
+export interface RotDiagnostic {
+  readonly age: RotAge
+  readonly reasoningShare: number
+  readonly placeholderShare: number
+  readonly duplicates: RotDuplicates
+  readonly superseded: RotSuperseded
+}
+
+function share(part: number, total: number): number {
+  if (total <= 0) return 0
+  return Number((part / total).toFixed(3))
+}
+
+export function rotDiagnostics(
+  messages: readonly RequestMessage[],
+  charsPerToken: number,
+  toolCalls: ReadonlyMap<string, ToolCallInfo>,
+  rewritten: RewrittenIds | undefined,
+  dedupeTools: readonly string[] = [],
+): RotDiagnostic {
+  const total = estimateMessages(messages, charsPerToken)
+  const last2Start = Math.max(0, messages.length - 2)
+  const last8Start = Math.max(0, messages.length - 8)
+
+  let last2 = 0
+  let last8 = 0
+  let older = 0
+  let reasoning = 0
+  let placeholders = 0
+
+  const duplicateGroups = new Map<string, Map<string, number[]>>()
+  const dedupeSignatures = new Set<string>()
+  const reads = new Map<string, { text: string; tokens: number }[]>()
+
+  messages.forEach((message, index) => {
+    const messageTokens = 8 + estimateTokens(message.content, charsPerToken)
+    if (index >= last2Start) last2 += messageTokens
+    else if (index >= last8Start) last8 += messageTokens
+    else older += messageTokens
+
+    for (const part of partsOf(message.content)) {
+      if (!isRecord(part)) continue
+
+      if (part.type === "reasoning" || part.type === "thinking" || part.type === "redacted-reasoning") {
+        reasoning += estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken)
+        continue
+      }
+
+      if (!isToolResultPart(part)) continue
+
+      const tokens = estimateTokens(part.result, charsPerToken)
+      if (rewritten?.has(part.id)) {
+        placeholders += tokens
+        continue
+      }
+
+      const call = toolCalls.get(part.id)
+      if (!call || call.input === undefined) continue
+
+      const text = textOf(part.result.value)
+      const signature = `${part.name}::${stableSignature(call.input)}`
+      if (matchesToolName(part.name, dedupeTools, part.namespace)) dedupeSignatures.add(signature)
+      const byText = duplicateGroups.get(signature)
+      if (!byText) {
+        duplicateGroups.set(signature, new Map([[text, [tokens]]]))
+      } else {
+        const list = byText.get(text)
+        if (list) list.push(tokens)
+        else byText.set(text, [tokens])
+      }
+
+      if (matchesToolName(part.name, ["read"], part.namespace)) {
+        for (const path of getFilePaths(part.name, call.input)) {
+          const key = `${path}::${signature}`
+          const list = reads.get(key)
+          if (list) list.push({ text, tokens })
+          else reads.set(key, [{ text, tokens }])
+        }
+      }
+    }
+  })
+
+  let groups = 0
+  let copies = 0
+  let duplicateTokens = 0
+  let dedupeGroups = 0
+  let dedupeCopies = 0
+  let dedupeTokens = 0
+
+  for (const [signature, byText] of duplicateGroups) {
+    const dedupe = dedupeSignatures.has(signature)
+    for (const list of byText.values()) {
+      if (list.length < 2) continue
+      groups += 1
+      copies += list.length - 1
+      for (const tokens of list.slice(1)) duplicateTokens += tokens
+      if (!dedupe) continue
+      dedupeGroups += 1
+      dedupeCopies += list.length - 1
+      for (const tokens of list.slice(1)) dedupeTokens += tokens
+    }
+  }
+
+  let supersededResults = 0
+  let supersededTokens = 0
+
+  for (const list of reads.values()) {
+    if (list.length < 2) continue
+    const latest = list[list.length - 1]
+    if (!latest) continue
+    for (const entry of list.slice(0, -1)) {
+      if (entry.text === latest.text) continue
+      supersededResults += 1
+      supersededTokens += entry.tokens
+    }
+  }
+
+  return {
+    age: { last2, last8, older },
+    reasoningShare: share(reasoning, total),
+    placeholderShare: share(placeholders, total),
+    duplicates: {
+      groups,
+      copies,
+      tokens: duplicateTokens,
+      dedupeGroups,
+      dedupeCopies,
+      dedupeTokens,
+    },
+    superseded: { results: supersededResults, tokens: supersededTokens },
+  }
+}
+
+function partsOf(content: unknown): unknown[] {
+  return Array.isArray(content) ? content : []
+}
+
+function isToolResultPart(value: unknown): value is ToolResultPart {
+  return value !== null && typeof value === "object" && (value as { type?: unknown }).type === "tool-result"
+}
+
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value
+  if (value === null || value === undefined) return ""
+  try {
+    return JSON.stringify(value) ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function truncateMiddle(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const head = Math.max(1, Math.ceil(maxChars * 0.6))
+  const tail = Math.max(0, maxChars - head)
+  return `${text.slice(0, head)}\n...\n${text.slice(-tail)}`
+}
+
+const DEFAULT_PLACEHOLDER_TOKENS = 64
+
+/** First file path from the call, shortened for a compact log/context label. */
+function pathLabel(part: ToolResultPart, input: FitContextInput): string | undefined {
+  const call = input.toolCalls?.get(part.id)
+  const path = getFilePaths(part.name, call?.input)[0]
+  if (!path) return undefined
+  return path.length > 80 ? `…${path.slice(-77)}` : path
+}
+
+function placeholderFor(
+  part: ToolResultPart,
+  originalTokens: number,
+  input: FitContextInput,
+  includeExcerpt = true,
+): string {
+  const target = Math.max(16, Math.floor(input.placeholderTokens ?? DEFAULT_PLACEHOLDER_TOKENS))
+  const originalText = textOf(part.result.value)
+  const path = pathLabel(part, input)
+  const header = [
+    `[context-clues] Truncated ${part.name} output`,
+    `(~${originalTokens} tokens, ${originalText.length} chars)`,
+    ...(path ? [`from ${path}`] : []),
+    `call ${part.id}.`,
+    "Re-run a narrower command for details.",
+  ].join(" ")
+
+  const excerptChars = includeExcerpt ? Math.max(0, target * input.charsPerToken - header.length - 1) : 0
+  const excerpt = excerptChars >= 40 ? originalText.slice(0, excerptChars) : ""
+  return excerpt ? `${header}\n${excerpt}` : header
+}
+
+function cappedPlaceholder(
+  part: ToolResultPart,
+  originalTokens: number,
+  capTokens: number,
+  input: FitContextInput,
+): string {
+  const originalText = textOf(part.result.value)
+  const header = [
+    `[context-clues] Capped ${part.name} output at ~${capTokens} tokens`,
+    `(was ~${originalTokens}, call ${part.id}).`,
+    "Re-read a narrower range for the rest.",
+  ].join(" ")
+
+  const maxChars = Math.max(0, capTokens * input.charsPerToken - header.length - 1)
+  return maxChars > 0 ? `${header}\n${truncateMiddle(originalText, maxChars)}` : header
+}
+
+/**
+ * Why old reasoning was not replaced. `skipped` alone cannot tell a harmless
+ * routing hint (`itemId` with no encrypted payload) from a signed or truly
+ * encrypted part, and only the latter two require a different recovery lever.
+ */
+export interface ReasoningSkipCounts {
+  readonly signed: number
+  readonly encrypted: number
+  /** Unrecognized provider metadata, or metadata-only reasoning text. */
+  readonly metadata: number
+  /** Redacted reasoning or a part without a replaceable text field. */
+  readonly other: number
+}
+
+type ReasoningMetadataVerdict = "safe" | "signed" | "encrypted" | "metadata"
+
+/**
+ * Signed and encrypted reasoning is provider-owned and must survive verbatim.
+ * Plain reasoning can still carry routing metadata that is safe to keep while
+ * the text is stubbed:
+ *
+ * - `reasoningField` names the provider's reasoning text field.
+ * - `itemId` is an opaque replay identifier; it is preserved unchanged.
+ * - `reasoningEncryptedContent: null` means the provider returned no opaque
+ *   payload, so there is nothing to protect.
+ * - An empty `signature` carries no signature.
+ *
+ * `reasoningDetails` is deliberately not treated as safe: it can replay the
+ * full reasoning text from metadata, so stubbing the text would not reduce the
+ * request and would desynchronize the two copies. Anything unrecognized is
+ * left alone.
+ */
+function reasoningMetadataVerdict(value: unknown): ReasoningMetadataVerdict {
+  if (value === undefined) return "safe"
+  if (!isRecord(value)) return "metadata"
+
+  for (const namespace of Object.values(value)) {
+    if (!isRecord(namespace)) return "metadata"
+    for (const [key, entry] of Object.entries(namespace)) {
+      if (key === "reasoningField" || key === "itemId") {
+        if (typeof entry !== "string") return "metadata"
+        continue
+      }
+      if (key === "reasoningEncryptedContent") {
+        if (entry === null || entry === undefined) continue
+        if (typeof entry === "string" && entry.length === 0) continue
+        return "encrypted"
+      }
+      if (key === "signature") {
+        if (typeof entry !== "string") return "metadata"
+        if (entry.length > 0) return "signed"
+        continue
+      }
+      if (key === "reasoningDetails") {
+        if (!Array.isArray(entry)) return "metadata"
+        for (const detail of entry) {
+          if (isRecord(detail) && detail.type === "reasoning.encrypted") return "encrypted"
+        }
+        return "metadata"
+      }
+      return "metadata"
+    }
+  }
+
+  return "safe"
+}
+
+type ReasoningVerdict =
+  | { readonly trimmable: true }
+  | { readonly trimmable: false; readonly reason: keyof ReasoningSkipCounts }
+
+function reasoningVerdict(value: unknown): ReasoningVerdict {
+  if (!isRecord(value)) return { trimmable: false, reason: "other" }
+  if (value.type !== "reasoning" && value.type !== "thinking") {
+    return { trimmable: false, reason: "other" }
+  }
+  if (value.encrypted !== undefined) {
+    if (typeof value.encrypted !== "string" || value.encrypted.length > 0) {
+      return { trimmable: false, reason: "encrypted" }
+    }
+  }
+  if (value.signature !== undefined) {
+    if (typeof value.signature !== "string" || value.signature.length > 0) {
+      return { trimmable: false, reason: "signed" }
+    }
+  }
+
+  const metadata = reasoningMetadataVerdict(value.providerMetadata)
+  if (metadata !== "safe") return { trimmable: false, reason: metadata }
+
+  if (typeof value.text !== "string" && typeof value.reasoning !== "string") {
+    return { trimmable: false, reason: "other" }
+  }
+  return { trimmable: true }
+}
+
+function isReasoningPart(value: unknown): value is Record<string, unknown> {
+  return isRecord(value)
+    && (value.type === "reasoning" || value.type === "thinking" || value.type === "redacted-reasoning")
+}
+
+/**
+ * Replace every old plain reasoning part with a short marker, preserving the
+ * part envelope.
+ *
+ * The whole old prefix is trimmed in one pass, not just the part that covers
+ * the deficit. A deficit-sized trim is re-evaluated from the oldest part on
+ * every request, so as the request grows the frontier moves one part at a time
+ * through the *start* of the prompt. Providers cache a prompt by prefix, so
+ * each extension invalidated everything after that early part: a 10-hour
+ * window spent 2.2M uncached prompt tokens on 15 extensions, while calls that
+ * kept the frontier unchanged stayed at a 98% cache hit. Trimming all eligible
+ * parts keeps the frontier at the protected-tail boundary - as long as the
+ * request keeps needing this pass, it only moves when a reasoning part ages
+ * out of the tail - and leaves headroom instead of riding the ceiling.
+ */
+function trimOldReasoning(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  input: FitContextInput,
+): {
+  count: number
+  saved: number
+  eligible: number
+  skipped: number
+  skipReasons: ReasoningSkipCounts
+} {
+  let count = 0
+  let saved = 0
+  let eligible = 0
+  let skipped = 0
+  const skipReasons = { signed: 0, encrypted: 0, metadata: 0, other: 0 }
+
+  for (let index = 0; index < protectedFrom; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+
+    for (const part of partsOf(message.content)) {
+      const verdict = reasoningVerdict(part)
+      if (!verdict.trimmable) {
+        if (isReasoningPart(part)) {
+          skipped += 1
+          skipReasons[verdict.reason] += 1
+        }
+        continue
+      }
+      if (!isRecord(part)) continue
+      eligible += 1
+
+      const fields = (["text", "reasoning"] as const).filter(
+        (field) => typeof part[field] === "string",
+      )
+      if (fields.length === 0) continue
+
+      const before = estimateTokens(part, input.charsPerToken)
+      const tokens = Math.max(
+        ...fields.map((field) => estimateTokens(part[field], input.charsPerToken)),
+      )
+      const marker = `[context-clues] Earlier reasoning omitted (~${tokens} tokens).`
+      const original = fields.map((field) => [field, part[field]] as const)
+      for (const field of fields) part[field] = marker
+
+      const after = estimateTokens(part, input.charsPerToken)
+      if (after >= before) {
+        for (const [field, value] of original) part[field] = value
+        continue
+      }
+      count += 1
+      saved += before - after
+    }
+  }
+
+  return { count, saved, eligible, skipped, skipReasons }
+}
+
+/**
+ * Cap tool results inside the protected tail, oldest first, so the newest
+ * result survives longest. Only used after the old-result and reasoning passes
+ * have failed to bring the request under budget.
+ *
+ * `maxRecentToolResultTokens` is the maximum size, not a trigger: when a result
+ * is already below the cap but the request is still over, it is capped just
+ * enough to cover the remaining deficit (never below `minToolResultTokens`).
+ * In a long session the overage is often a burst of new, individually small
+ * results; a fixed cap alone cannot recover from that.
+ */
+function capRecentResults(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  input: FitContextInput,
+  currentTokens: number,
+): { count: number; saved: number } {
+  const cap = Math.max(0, Math.floor(input.maxRecentToolResultTokens ?? 0))
+  if (cap <= 0) return { count: 0, saved: 0 }
+
+  let count = 0
+  let saved = 0
+  const floor = Math.max(16, Math.min(cap, Math.floor(input.minToolResultTokens)))
+
+  outer: for (let index = protectedFrom; index < messages.length; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+
+    for (const part of partsOf(message.content)) {
+      const remaining = currentTokens - saved - input.availableTokens
+      if (remaining <= 0) break outer
+      if (!isToolResultPart(part)) continue
+      if (input.ledger?.has(part.id)) continue
+      if (isProtected(part, input)) continue
+
+      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      if (oldTokens <= floor) continue
+
+      // Leave a small margin for envelope estimation and never exceed the cap.
+      const target = Math.max(floor, Math.min(cap, oldTokens - remaining - 8))
+      if (target >= oldTokens) continue
+
+      const text = cappedPlaceholder(part, oldTokens, target, input)
+      const replacement = replacementResult(part.result, text)
+      const newTokens = estimateTokens(replacement, input.charsPerToken)
+      if (newTokens >= oldTokens) continue
+
+      notifyRewrite(input, part, textOf(part.result.value), "truncated")
+      part.result = replacement
+      input.ledger?.set(part.id, { kind: "truncated", text })
+      count += 1
+      saved += oldTokens - newTokens
+    }
+  }
+
+  return { count, saved }
+}
+
+const DUPLICATE_PREFIX = "[context-clues] Duplicate"
+
+function duplicatePlaceholder(part: ToolResultPart, originalTokens: number): string {
+  return `${DUPLICATE_PREFIX} ${part.name} call; identical output kept earlier (~${originalTokens} tokens).`
+}
+
+function notifyRewrite(
+  input: FitContextInput,
+  part: ToolResultPart,
+  originalText: string,
+  kind: "truncated" | "duplicate",
+): void {
+  if (!input.onRewrite) return
+  try {
+    input.onRewrite(part, originalText, kind)
+  } catch {
+    // Diagnostics must never break the rewrite pass.
+  }
+}
+
+function replacementResult(original: ToolResultValue, text: string): ToolResultValue {
+  if (original.type === "content") {
+    return { type: "content", value: [{ type: "text", text }] }
+  }
+  return { type: original.type, value: text }
+}
+
+function isProtected(part: ToolResultPart, input: FitContextInput): boolean {
+  const call = input.toolCalls?.get(part.id)
+  return isToolCallProtected(
+    call?.name ?? part.name,
+    call?.input,
+    input.protection,
+    call?.namespace ?? part.namespace,
+  )
+}
+
+interface DuplicateCandidate {
+  readonly part: ToolResultPart
+  readonly tokens: number
+}
+
+interface DuplicateGroup {
+  readonly text: string
+  readonly members: DuplicateCandidate[]
+}
+
+/**
+ * Replace later copies of a repeated call with a pointer at the first output.
+ * Grouping needs identical arguments *and* identical result text, so a command
+ * that returned different data is never collapsed. Keeping the earliest copy
+ * also keeps the cached prefix stable.
+ */
+function collapseDuplicates(
+  messages: readonly RequestMessage[],
+  input: FitContextInput,
+): { count: number; saved: number } {
+  const allowed = input.dedupeTools ?? []
+  if (allowed.length === 0) return { count: 0, saved: 0 }
+
+  const groups = new Map<string, DuplicateGroup[]>()
+
+  for (const message of messages) {
+    for (const part of partsOf(message.content)) {
+      if (!isToolResultPart(part)) continue
+      if (input.ledger?.has(part.id)) continue
+      if (!matchesToolName(part.name, allowed, part.namespace)) continue
+      if (isProtected(part, input)) continue
+
+      const call = input.toolCalls?.get(part.id)
+      if (!call || call.input === undefined) continue
+      if (call.name !== part.name) continue
+
+      const text = textOf(part.result.value)
+      const signature = `${part.name}::${stableSignature(call.input)}`
+      const candidate: DuplicateCandidate = {
+        part,
+        tokens: estimateTokens(part.result, input.charsPerToken),
+      }
+
+      const subgroups = groups.get(signature)
+      if (!subgroups) {
+        groups.set(signature, [{ text, members: [candidate] }])
+        continue
+      }
+
+      const subgroup = subgroups.find((entry) => entry.text === text)
+      if (subgroup) subgroup.members.push(candidate)
+      else subgroups.push({ text, members: [candidate] })
+    }
+  }
+
+  let count = 0
+  let saved = 0
+
+  for (const subgroups of groups.values()) {
+    for (const group of subgroups) {
+      if (group.members.length < 2) continue
+
+      for (const candidate of group.members.slice(1)) {
+        const text = duplicatePlaceholder(candidate.part, candidate.tokens)
+        const replacement = replacementResult(candidate.part.result, text)
+        const newTokens = estimateTokens(replacement, input.charsPerToken)
+        if (newTokens >= candidate.tokens) continue
+
+        notifyRewrite(input, candidate.part, group.text, "duplicate")
+        candidate.part.result = replacement
+        input.ledger?.set(candidate.part.id, { kind: "duplicate", text })
+        count += 1
+        saved += candidate.tokens - newTokens
+      }
+    }
+  }
+
+  return { count, saved }
+}
+
+/** Re-apply committed rewrites so the request prefix does not drift. */
+function applyLedger(
+  messages: readonly RequestMessage[],
+  input: FitContextInput,
+): { applied: number; saved: number } {
+  const ledger = input.ledger
+  if (!ledger || ledger.size === 0) return { applied: 0, saved: 0 }
+
+  let applied = 0
+  let saved = 0
+
+  for (const message of messages) {
+    for (const part of partsOf(message.content)) {
+      if (!isToolResultPart(part)) continue
+      const rewrite = ledger.get(part.id)
+      if (!rewrite) continue
+
+      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      part.result = replacementResult(part.result, rewrite.text)
+      const newTokens = estimateTokens(part.result, input.charsPerToken)
+      applied += 1
+      saved += oldTokens - newTokens
+    }
+  }
+
+  return { applied, saved }
+}
+
+/**
+ * Compact old committed truncation stubs that are still much larger than the
+ * configured placeholder target.
+ *
+ * A protected-tail result is capped "just enough" to fit, which can leave a
+ * fairly large excerpt in the ledger. Once that message ages out of the tail,
+ * the normal truncation sweep skips it because the rewrite is committed, so the
+ * excerpt stays for the rest of the session. A saturated session then has no
+ * victim left except reasoning and the newest results. Shrinking an old stub is
+ * cheaper: the text was already a summary, and the ledger is updated in place
+ * so later requests re-apply the smaller value and the prefix stays stable.
+ */
+function shrinkCommittedResults(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  input: FitContextInput,
+  currentTokens: number,
+): { count: number; saved: number } {
+  const ledger = input.ledger
+  if (!ledger || ledger.size === 0) return { count: 0, saved: 0 }
+
+  const target = Math.max(16, Math.floor(input.placeholderTokens ?? DEFAULT_PLACEHOLDER_TOKENS))
+  let count = 0
+  let saved = 0
+
+  outer: for (let index = 0; index < protectedFrom; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+
+    for (const part of partsOf(message.content)) {
+      if (currentTokens - saved <= input.availableTokens) break outer
+      if (!isToolResultPart(part)) continue
+
+      const rewrite = ledger.get(part.id)
+      if (!rewrite || rewrite.kind !== "truncated") continue
+      if (isProtected(part, input)) continue
+
+      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      // Leave already-small stubs alone; this pass is only for old caps that
+      // were sized to cover a deficit in the protected tail.
+      if (oldTokens <= target * 2) continue
+
+      const text = placeholderFor(part, oldTokens, input, false)
+      const replacement = replacementResult(part.result, text)
+      const newTokens = estimateTokens(replacement, input.charsPerToken)
+      if (newTokens >= oldTokens) continue
+
+      part.result = replacement
+      ledger.set(part.id, { kind: "truncated", text })
+      count += 1
+      saved += oldTokens - newTokens
+    }
+  }
+
+  return { count, saved }
+}
+
+/**
+ * Tighten the outgoing message list in place: restore committed rewrites,
+ * collapse identical calls, then truncate old tool results, until the estimate
+ * fits `availableTokens`. Messages are mutated because the host may pass class
+ * instances. Message envelopes and tool ids are preserved, so tool call/result
+ * pairing remains valid.
+ */
+export function fitContext(input: FitContextInput): FitContextResult {
+  const messages = input.messages
+  const beforeTokens = estimateMessages(messages, input.charsPerToken)
+  const protectedFrom = protectedFromIndex(
+    messages,
+    input.keepRecentMessages,
+    input.keepRecentTokens ?? 0,
+    input.charsPerToken,
+  )
+  let currentTokens = beforeTokens
+  let truncated = 0
+  let deduplicated = 0
+  let reasoningTrimmed = 0
+  let reasoningEligible = 0
+  let reasoningSkipped = 0
+  let reasoningSkipReasons: ReasoningSkipCounts = { signed: 0, encrypted: 0, metadata: 0, other: 0 }
+  let recentCapped = 0
+  let reshrunk = 0
+  let reapplied = 0
+
+  if (input.truncateToolResults) {
+    const restored = applyLedger(messages, input)
+    reapplied = restored.applied
+    currentTokens -= restored.saved
+
+    if (currentTokens > input.availableTokens) {
+      if (input.deduplicate === true) {
+        const collapsed = collapseDuplicates(messages, input)
+        deduplicated = collapsed.count
+        currentTokens -= collapsed.saved
+      }
+
+      if (currentTokens > input.availableTokens) {
+        outer: for (let index = 0; index < protectedFrom; index += 1) {
+          const message = messages[index]
+          if (!message) continue
+
+          for (const part of partsOf(message.content)) {
+            if (currentTokens <= input.availableTokens) break outer
+            if (!isToolResultPart(part)) continue
+            if (input.ledger?.has(part.id)) continue
+            if (isProtected(part, input)) continue
+
+            const oldTokens = estimateTokens(part.result, input.charsPerToken)
+            if (oldTokens <= input.minToolResultTokens) continue
+
+            const text = placeholderFor(part, oldTokens, input)
+            const replacement = replacementResult(part.result, text)
+            const newTokens = estimateTokens(replacement, input.charsPerToken)
+            if (newTokens >= oldTokens) continue
+
+            notifyRewrite(input, part, textOf(part.result.value), "truncated")
+            part.result = replacement
+            input.ledger?.set(part.id, { kind: "truncated", text })
+            currentTokens = currentTokens - oldTokens + newTokens
+            truncated += 1
+          }
+        }
+
+        if (currentTokens > input.availableTokens) {
+          const shrunk = shrinkCommittedResults(messages, protectedFrom, input, currentTokens)
+          reshrunk = shrunk.count
+          currentTokens -= shrunk.saved
+        }
+
+        if (currentTokens > input.availableTokens && input.trimReasoning === "last-resort") {
+          const trimmed = trimOldReasoning(messages, protectedFrom, input)
+          reasoningTrimmed = trimmed.count
+          reasoningEligible = trimmed.eligible
+          reasoningSkipped = trimmed.skipped
+          reasoningSkipReasons = trimmed.skipReasons
+          currentTokens -= trimmed.saved
+        }
+
+        if (currentTokens > input.availableTokens) {
+          const capped = capRecentResults(messages, protectedFrom, input, currentTokens)
+          recentCapped = capped.count
+          currentTokens -= capped.saved
+        }
+      }
+    }
+  }
+
+  return {
+    beforeTokens,
+    afterTokens: currentTokens,
+    truncated,
+    deduplicated,
+    reasoningTrimmed,
+    reasoningEligible,
+    reasoningSkipped,
+    reasoningSkipReasons,
+    recentCapped,
+    reshrunk,
+    reapplied,
+    protectedFrom,
+    overBudget: currentTokens > input.availableTokens,
+  }
+}
