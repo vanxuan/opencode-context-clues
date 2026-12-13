@@ -1,9 +1,17 @@
 {
   "name": "opencode-context-clues",
   "version": "0.1.8",
-  "description": "Per-call context budgeter for OpenCode 2",
+  "description": "Per-call context budgeter for OpenCode 2: tightens old tool results, reasoning, and duplicate calls before every dispatch.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vanxuan/opencode-context-clues.git"
+  },
+  "homepage": "https://github.com/vanxuan/opencode-context-clues#readme",
+  "bugs": {
+    "url": "https://github.com/vanxuan/opencode-context-clues/issues"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
@@ -21,6 +29,16 @@
   "engines": {
     "node": ">=20"
   },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "context",
+    "context-window",
+    "token-budget",
+    "compaction",
+    "llm",
+    "rag"
+  ],
   "peerDependencies": {
     "@opencode/plugin": ">=2.0.0 <3"
   },

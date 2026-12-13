@@ -37,8 +37,8 @@ function chunk(id: string, path: string, text: string, seq: number, callId = id)
 }
 
 test("tokenize splits identifiers and paths", () => {
-  assert.deepEqual(tokenize("applyDiscount src/checkout.ts SWA-509"), [
-    "apply", "discount", "src", "checkout", "ts", "swa", "509",
+  assert.deepEqual(tokenize("applyDiscount src/checkout.ts WEB-509"), [
+    "apply", "discount", "src", "checkout", "ts", "web", "509",
   ])
   assert.deepEqual(tokenize("the and for"), [])
 })
@@ -163,7 +163,7 @@ test("currentToolPaths reads the newest tool-call message", () => {
 })
 
 test("buildQuery strips directory noise from text paths", () => {
-  const absolute = "/var/www/html/.worktrees/swa-ses_dea2bdc70ffed6sT9tpBlVoATy/web/src/TrackOrderPopup.tsx"
+  const absolute = "/var/www/html/.worktrees/demo-ses_localworktree01/web/src/TrackOrderPopup.tsx"
   const query = buildQuery(
     [userMessage(`fix the checkout popup at ${absolute} with width 50/50 and port 11434/api; see https://example.com/foo`)],
     new Map(),
@@ -174,7 +174,7 @@ test("buildQuery strips directory noise from text paths", () => {
   assert.equal(query.terms.has("track"), true)
   assert.equal(query.terms.has("order"), true)
   assert.equal(query.terms.has("popup"), true)
-  for (const noise of ["var", "www", "html", "worktrees", "swa", "dea2bdc70ffed6s", "web", "src", "50", "11434", "api", "https", "example", "com", "foo"]) {
+  for (const noise of ["var", "www", "html", "worktrees", "demo", "localworktree01", "web", "src", "50", "11434", "api", "https", "example", "com", "foo"]) {
     assert.equal(query.terms.has(noise), false, `unexpected term: ${noise}`)
   }
 })
@@ -231,7 +231,7 @@ test("buildQuery skips a continuation message when choosing the anchor", () => {
 test("buildQuery skips injected background-result messages and their ids", () => {
   const injected = userMessage(
     '<background-result kind="shell" id="sh_24e5bef960017WDrvY2FJZ6PB3" state="completed" '
-      + 'command="cd /var/www/html/.worktrees/swa-ses_db1b02dddffeOL3PByYYrkSlag/bff && go run .">\n'
+      + 'command="cd /var/www/html/.worktrees/demo-ses_localworktree02/bff && go run .">\n'
       + 'command completed',
   )
   const messages = [
@@ -276,12 +276,12 @@ test("buildQuery drops a long hash instead of querying its fragments", () => {
 
 test("buildQuery drops opaque identifiers and credential-like tokens", () => {
   const query = buildQuery(
-    [userMessage("login abc12345 token 24fbcc527001f6 ticket SWA-594 checkout")],
+    [userMessage("login abc12345 token 0123456789abcdef ticket WEB-594 checkout")],
     new Map(),
   )
 
   assert.equal(query.terms.has("abc12345"), false)
-  assert.equal(query.terms.has("24fbcc527001f6"), false)
+  assert.equal(query.terms.has("0123456789abcdef"), false)
   assert.equal(query.terms.has("594"), true)
   assert.equal(query.terms.has("checkout"), true)
 })

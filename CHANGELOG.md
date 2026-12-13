@@ -1,0 +1,43 @@
+# Changelog
+
+Versions 0.1.0-0.1.5 predate this repository, so they have no tagged history
+here. Entries below cover what is verifiable from the source and the field
+notes; 0.1.8 is the first commit.
+
+## 0.1.8 - 2026-12-13
+
+- **Reasoning trim is monotonic.** `trimReasoning: "last-resort"` now replaces
+  every eligible old plain reasoning part in one pass instead of stopping once
+  the deficit is covered. A deficit-sized trim restarts from the oldest part on
+  each request, so its frontier walks through the start of the prompt and every
+  extension invalidates the provider's cached prefix. Matching this plugin's
+  requests to provider usage in a 10-hour host window showed 2.2M uncached
+  prompt tokens across 15 extensions (26% cache hit) versus 98% when the
+  frontier was unchanged. Taking the whole eligible prefix keeps the frontier at
+  the protected-tail boundary, where it only moves when a part ages out of the
+  tail.
+- **Long digests stay opaque.** `tokenize` split camelCase at every
+  digit-to-uppercase boundary, so a 64-char SHA256 became `a3`, `e19`, `b77`,
+  `ac69`, `ae6081`, and so on. The 2-7 char fragments slipped past the opaque
+  filter and entered the shadow query. The split now requires a following
+  lowercase word, so a digest is one token and is dropped whole.
+- **Logging.** `ledgerSize` is now the post-pass entry count, so the line that
+  creates rewrites no longer reports the previous count. `enabled` also logs
+  `dedupeTools`, `retrievalTopK`, `retrievalMaxChunks`, and `retrievalMaxBytes`.
+- **Tests.** 130 pass. The reasoning test asserts the whole eligible prefix is
+  trimmed; new cases pin hash tokenization and query filtering.
+
+## 0.1.7
+
+- Log a `warn` repeat for any over-budget episode still open after 50 calls or
+  one hour. Earlier behavior logged only the first call of an episode, so a
+  sustained over-budget session produced no later signal.
+- `enabled`/`disabled` lines carry the package version, registration count, and
+  setup lifetime.
+
+## 0.1.6
+
+- Split the residual breakdown into `envelope` and `otherPayload`.
+- Add the `rot` block (age buckets, reasoning and placeholder shares,
+  duplicates, superseded reads) for tuning `keepRecentTokens`,
+  `minToolResultTokens`, and the protection lists.

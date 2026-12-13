@@ -1,11 +1,39 @@
 # context-clues
 
-A per-call context governor for OpenCode 2. It measures the outgoing model
-request and truncates old tool results so a long session does not keep sending
-stale, oversized output to the model.
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![node](https://img.shields.io/badge/node-%3E%3D20-informational)](package.json)
+[![tests](https://img.shields.io/badge/tests-130%20passing-brightgreen)](test)
+
+A per-call context governor for [OpenCode 2](https://opencode.ai). It measures
+the outgoing model request and tightens old tool results, reasoning, and
+duplicate calls before every dispatch, so a long session does not keep
+resending stale, oversized output.
 
 This is the first layer of `context-clues`, not the full RAG yet. Retrieval,
-ephemeral evidence blocks, and durable session state are follow-up work.
+ephemeral evidence blocks, and durable session state are follow-up work; phase-1
+shadow retrieval is already available and logs what it would have injected.
+
+## Quick start
+
+```sh
+git clone git@github.com:vanxuan/opencode-context-clues.git
+cd opencode-context-clues
+npm install
+```
+
+Register the package directory, not the entry file - an OpenCode 2 plugin is a
+directory:
+
+```jsonc
+// .opencode/opencode.jsonc
+{
+  "plugins": [{ "package": "../opencode-context-clues" }]
+}
+```
+
+Settings live in `.opencode/context-clues.json` in the canonical checkout. With
+no settings file the defaults apply, and `mode: "observe"` measures without
+changing the request. See [Options](#options).
 
 ## What it does
 
@@ -328,9 +356,18 @@ Use it to judge query quality before trusting retrieval. A long run of `gated: t
 
 ## Registration
 
+OpenCode 2 loads plugins as package directories. Point the entry at the clone
+(absolute or repo-relative), or publish your fork and use its package name:
+
 ```jsonc
 {
-  "plugins": ["/softs/opencode-context-clues"]
+  "plugins": ["../opencode-context-clues"]
+}
+```
+
+```jsonc
+{
+  "plugins": [{ "package": "opencode-context-clues" }]
 }
 ```
 
@@ -343,7 +380,20 @@ npm install
 npm run check
 ```
 
-Tests are unit-level and do not need an OpenCode server.
+Tests are unit-level and do not need an OpenCode server. `node --import tsx
+--test test/budget.test.ts` runs one file, and `--test-name-pattern="..."` runs
+one case.
+
+## Contributing
+
+Issues and pull requests are welcome. Keep the split this package depends on:
+it tightens only the outgoing request, never persisted history or another
+plugin's state. Add a test for any change to `fitContext`, the ledger, or the
+query builder, and run `npm run check` before opening a PR.
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Design notes
 
