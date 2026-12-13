@@ -1,8 +1,16 @@
 # Changelog
 
-Versions 0.1.0-0.1.5 predate this repository, so they have no tagged history
+Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
+
+## 0.1.9 - 2026-12-13
+
+- `npm test` works on Node 20 and on Windows shells. The previous
+  `node --test test/*.test.ts` relied on the caller expanding the glob, which
+  only happens in POSIX shells or on Node 22+; under cmd.exe/PowerShell on Node
+  20 the run failed outright. A small runner enumerates `test/*.test.ts`
+  instead. CI runs on Node 20 and 22 to match the `engines` field.
 
 ## 0.1.8 - 2026-12-13
 

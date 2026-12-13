@@ -1,6 +1,6 @@
 {
   "name": "opencode-context-clues",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Per-call context budgeter for OpenCode 2: tightens old tool results, reasoning, and duplicate calls before every dispatch.",
   "type": "module",
   "license": "MIT",
@@ -23,7 +23,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/*.test.ts",
+    "test": "node test/run.mjs",
     "check": "npm run typecheck && npm test"
   },
   "engines": {
