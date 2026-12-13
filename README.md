@@ -53,7 +53,9 @@ For every model dispatch it:
 6. In `last-resort` mode, also replaces old reasoning and finally caps an
    oversized protected-tail result; both passes run only after tool-result
    truncation failed. A still-over request first compacts old committed caps
-   whose excerpt is much larger than `placeholderTokens`.
+   whose excerpt is much larger than `placeholderTokens`. With
+   `maxToolInputTokens` set, it can also cap long strings inside old tool-call
+   inputs whose result is already a committed stub.
 7. Optionally caps `event.options.maxTokens`.
 
 It preserves message envelopes and every tool-result `id`/`name`, so tool
@@ -85,7 +87,8 @@ trimmed well below the provider's reported prompt.
 | `placeholderTokens` | `64` | Target size of a truncation stub. The stub keeps the tool name, original size, first path, call id, and a short head excerpt. |
 | `trimReasoning` | `"off"` | `off` or `last-resort`. The latter replaces every eligible old plain reasoning part in one pass, only after tool-result truncation is exhausted and the request is still over budget. One pass keeps the trim frontier at the tail and the cached prefix stable. Signed, encrypted, and redacted reasoning is never touched; provider metadata that only names the reasoning field is preserved. |
 | `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; `0` disables the pass. |
-| `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, and deduplication). |
+| `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. `0` disables the pass. |
+| `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, deduplication, and tool-input capping). |
 | `deduplicate` | `true` | Collapse later copies of an identical call to a pointer at the first output. |
 | `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |
 | `protectedTools` | see below | Tool names or globs whose results are never rewritten. |
@@ -168,13 +171,18 @@ riding the ceiling. Routing metadata is kept without blocking the trim: an
 `itemId`, a `reasoningField`, an empty `signature`, and
 `reasoningEncryptedContent: null` carry no payload of their own. Metadata that
 can replay the reasoning text (`reasoningDetails`) or any unrecognized key is
-left alone. Then `maxRecentToolResultTokens` caps results in the protected
-tail, oldest first, so the newest result is trimmed last. That pass is
-deficit-aware: a result already below the configured cap is still trimmed when
-the request is over, so a burst of individually small new results cannot keep
-the request above the ceiling. These passes are off by default; expect them
-only on requests whose fixed cost, instructions, and recent turn already exceed
-the ceiling.
+left alone. Then `maxToolInputTokens` caps long strings inside old tool-call
+inputs whose result is already a committed stub; only calls outside the
+protected tail are eligible, and the whole prefix is capped in one pass for the
+same cache reason. A 2026-12-13 window showed why this lever matters: 23 calls
+stayed over the 200k ceiling for 9m25s with 62k tokens of tool-call inputs, 18k
+of old results that were all below `minToolResultTokens`, and 0 truncations
+left. `maxRecentToolResultTokens` then caps results in the protected tail,
+oldest first, so the newest result is trimmed last. That pass is deficit-aware:
+a result already below the configured cap is still trimmed when the request is
+over, so a burst of individually small new results cannot keep the request above
+the ceiling. These passes are off by default; expect them only on requests whose
+fixed cost, instructions, and recent turn already exceed the ceiling.
 
 Once a result is rewritten, the decision is committed to a per-session ledger.
 Later requests re-apply the stored placeholder verbatim, and new rewrites are
@@ -210,9 +218,9 @@ log file can be attributed across worktrees and host restarts. Per request,
 `logLevel: "debug"` logs one `context budget checked` line per request that fit
 without a rewrite, `tightened old tool results` when result truncation,
 deduplication, or old-stub compaction ran, and `tightened context` when only the
-last-resort reasoning or recent-result pass ran. Each line carries `messages`,
-`systemParts`, and `toolCount` so a fixed-cost estimate can be compared with the
-request that produced it. Besides the `residual` breakdown, the line carries a
+last-resort reasoning, tool-input, or recent-result pass ran. Each line carries
+`messages`, `systemParts`, and `toolCount` so a fixed-cost estimate can be
+compared with the request that produced it. Besides the `residual` breakdown, the line carries a
 `diagnostics` block with counts and the five largest tool results:
 
 ```json
@@ -241,7 +249,7 @@ request that produced it. Besides the `residual` breakdown, the line carries a
 }
 ```
 
-`eligible` means the truncation pass could rewrite that result on the next request. This is the data for tuning `keepRecentTokens`, `minToolResultTokens`, `protectedTools`, and `dedupeTools`. `otherParts` ranks the non-text part groups that make up the payload side of the `other` residual (images and file attachments are common); message and part envelopes are not included. `envelope` is the structural cost of message and part wrappers, and `otherPayload` is the full non-text payload total, so `envelope + otherPayload` equals the `other` field of `residual`. String user and assistant turns are attributed to `userText`/`assistantText`, not `other`. A non-zero `reshrunk` means the request was still over after the old-result sweep and old committed caps were compacted to `placeholderTokens`-sized stubs.
+`eligible` means the truncation pass could rewrite that result on the next request. This is the data for tuning `keepRecentTokens`, `minToolResultTokens`, `protectedTools`, and `dedupeTools`. `otherParts` ranks the non-text part groups that make up the payload side of the `other` residual (images and file attachments are common); message and part envelopes are not included. `envelope` is the structural cost of message and part wrappers, and `otherPayload` is the full non-text payload total, so `envelope + otherPayload` equals the `other` field of `residual`. String user and assistant turns are attributed to `userText`/`assistantText`, not `other`. A non-zero `reshrunk` means the request was still over after the old-result sweep and old committed caps were compacted to `placeholderTokens`-sized stubs. A non-zero `inputsTrimmed` means old tool-call inputs were capped (`maxToolInputTokens`) on a request that was still over after result truncation and reasoning.
 
 When the last-resort pass finds old reasoning, the same line carries a compact
 `reasoningTrim` block:
@@ -250,15 +258,16 @@ When the last-resort pass finds old reasoning, the same line carries a compact
 "reasoningTrim": {
   "eligible": 42,
   "skipped": 18,
+  "noGain": 3,
   "skippedReasons": { "signed": 0, "encrypted": 2, "metadata": 16, "other": 0 }
 }
 ```
 
 `eligible` counts old reasoning parts the last-resort pass could replace;
-`skipped` counts those it refused. The pass replaces the whole eligible
-prefix in one go, so `reasoningTrimmed` normally equals `eligible` (a part
-whose marker would not be smaller is left alone). `skippedReasons` splits
-refusals by cause:
+`skipped` counts those it refused; `noGain` counts parts where the marker would
+not be smaller, so `eligible = reasoningTrimmed + noGain`. The pass replaces the
+whole eligible prefix in one go, so `reasoningTrimmed` normally equals `eligible`
+minus those no-gain parts. `skippedReasons` splits refusals by cause:
 `signed` (a non-empty signature), `encrypted` (a ciphertext, encrypted
 content, or encrypted reasoning detail), `metadata` (unrecognized provider
 metadata or reasoning text replayed from metadata), and `other` (redacted

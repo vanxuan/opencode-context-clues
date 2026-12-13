@@ -1111,5 +1111,88 @@ test("reasoning runs before the newest-result cap", () => {
   assert.equal(partOf(newest).result.value, big(8_000))
 })
 
+test("counts reasoning parts whose marker would not shrink", () => {
+  const tiny = reasoningMessage("ok")
+  const result = fitContext({
+    messages: [tiny, textMessage(big(4_000)), textMessage("now")],
+    availableTokens: 100,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    trimReasoning: "last-resort",
+  })
 
+  assert.equal(result.reasoningTrimmed, 0)
+  assert.equal(result.reasoningEligible, 1)
+  assert.equal(result.reasoningNoGain, 1)
+  assert.equal(result.reasoningSkipped, 0)
+  assert.equal(result.reasoningEligible, result.reasoningTrimmed + result.reasoningNoGain)
+  assert.equal((tiny.content as { text: string }[])[0]!.text, "ok")
+})
+
+test("caps long strings in an old tool-call input whose result is committed", () => {
+  const command = `Set-Content ${"x".repeat(4_000)}`
+  const note = "y".repeat(66)
+  const call = callMessage("call_1", "shell", { command, timeout: 120_000, workdir: "C:\\repo", note })
+  const result = toolMessage("call_1", "shell", "ok")
+  const ledger = new Map<string, LedgerRewrite>([["call_1", { kind: "truncated", text: "[stub]" }]])
+  const outcome = fitContext({
+    messages: [call, result, textMessage("now")],
+    availableTokens: 40,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    maxToolInputTokens: 16,
+    ledger,
+  })
+
+  assert.equal(outcome.inputsTrimmed, 1)
+  const input = (call.content as { input: Record<string, unknown> }[])[0]!.input
+  assert.match(String(input.command), /^\S[\s\S]*\.\.\.[\s\S]*\S$/)
+  assert.ok(String(input.command).length <= 69)
+  assert.equal(input.timeout, 120_000)
+  assert.equal(input.workdir, "C:\\repo")
+  assert.equal(input.note, note)
+})
+
+test("leaves uncommitted and recent tool-call inputs alone", () => {
+  const oldCall = callMessage("old", "shell", { command: big(4_000) })
+  const recentCall = callMessage("recent", "shell", { command: big(4_000) })
+  const ledger = new Map<string, LedgerRewrite>([["recent", { kind: "truncated", text: "[stub]" }]])
+  const outcome = fitContext({
+    messages: [oldCall, recentCall, textMessage("now")],
+    availableTokens: 40,
+    keepRecentMessages: 2,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    maxToolInputTokens: 16,
+    ledger,
+  })
+
+  assert.equal(outcome.inputsTrimmed, 0)
+  assert.equal((oldCall.content as { input: { command: string } }[])[0]!.input.command, big(4_000))
+  assert.equal((recentCall.content as { input: { command: string } }[])[0]!.input.command, big(4_000))
+})
+
+test("does not cap tool-call inputs when the request fits", () => {
+  const call = callMessage("call_1", "shell", { command: big(4_000) })
+  const result = toolMessage("call_1", "shell", "ok")
+  const ledger = new Map<string, LedgerRewrite>([["call_1", { kind: "truncated", text: "[stub]" }]])
+  const outcome = fitContext({
+    messages: [call, result, textMessage("now")],
+    availableTokens: 1_000_000,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    maxToolInputTokens: 16,
+    ledger,
+  })
+
+  assert.equal(outcome.inputsTrimmed, 0)
+  assert.equal((call.content as { input: { command: string } }[])[0]!.input.command, big(4_000))
+})
 

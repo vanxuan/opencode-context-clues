@@ -31,6 +31,11 @@ export interface FitContextInput {
    * `0` or absent disables the pass.
    */
   readonly maxRecentToolResultTokens?: number
+  /**
+   * Cap each string value inside an old tool-call input whose result is
+   * already committed to the ledger. `0` or absent disables the pass.
+   */
+  readonly maxToolInputTokens?: number
   readonly charsPerToken: number
   readonly truncateToolResults: boolean
   /** Tool-call index for argument-aware protection and deduplication. */
@@ -62,6 +67,11 @@ export interface FitContextResult {
   readonly reasoningTrimmed: number
   /** Old reasoning parts the last-resort pass could safely replace. */
   readonly reasoningEligible: number
+  /**
+   * Eligible reasoning parts left as-is because the marker would not be
+   * smaller than the original text. `eligible = trimmed + noGain`.
+   */
+  readonly reasoningNoGain: number
   /** Old reasoning parts skipped because they are signed, encrypted, or redacted. */
   readonly reasoningSkipped: number
   /** Why `reasoningSkipped` parts were refused, for tuning and log triage. */
@@ -74,6 +84,8 @@ export interface FitContextResult {
    * ledger text still keeps the session over budget.
    */
   readonly reshrunk: number
+  /** Old tool-call inputs whose long string values were capped on this request. */
+  readonly inputsTrimmed: number
   /** Rewrites restored from the ledger on this request. */
   readonly reapplied: number
   /** Index where the protected tail starts; messages before it were eligible. */
@@ -804,12 +816,14 @@ function trimOldReasoning(
   count: number
   saved: number
   eligible: number
+  noGain: number
   skipped: number
   skipReasons: ReasoningSkipCounts
 } {
   let count = 0
   let saved = 0
   let eligible = 0
+  let noGain = 0
   let skipped = 0
   const skipReasons = { signed: 0, encrypted: 0, metadata: 0, other: 0 }
 
@@ -845,6 +859,7 @@ function trimOldReasoning(
       const after = estimateTokens(part, input.charsPerToken)
       if (after >= before) {
         for (const [field, value] of original) part[field] = value
+        noGain += 1
         continue
       }
       count += 1
@@ -852,7 +867,7 @@ function trimOldReasoning(
     }
   }
 
-  return { count, saved, eligible, skipped, skipReasons }
+  return { count, saved, eligible, noGain, skipped, skipReasons }
 }
 
 /**
@@ -1116,6 +1131,104 @@ function shrinkCommittedResults(
 }
 
 /**
+ * Cap long strings inside old tool-call inputs.
+ *
+ * The truncation sweep only targets tool *results*, but a request carries the
+ * call input too: shell commands, edit payloads, and written file contents. In
+ * a long coding session those inputs can outweigh the residual results. One
+ * 938-message window held 62k input tokens against 18k of old results, and
+ * every remaining result was below `minToolResultTokens`, so the size passes
+ * had nothing left to take and the request rode the ceiling for 23 calls.
+ *
+ * Only calls whose result is already in the ledger are eligible, so the pass
+ * collapses the other half of an already-collapsed pair and never touches a
+ * call whose output is still live. It takes the whole old prefix in one pass
+ * (like the reasoning trim) to keep the rewrite frontier at the protected-tail
+ * boundary instead of walking through the start of the prompt. Keys, short
+ * fields, and the head and tail of a long value are preserved, so the provider
+ * still receives a structurally valid input.
+ */
+function capToolCallInputs(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  input: FitContextInput,
+): { count: number; saved: number } {
+  const cap = Math.max(0, Math.floor(input.maxToolInputTokens ?? 0))
+  const ledger = input.ledger
+  if (cap <= 0 || !ledger || ledger.size === 0) return { count: 0, saved: 0 }
+
+  const maxChars = Math.max(32, Math.floor(cap * input.charsPerToken))
+  let count = 0
+  let saved = 0
+
+  for (let index = 0; index < protectedFrom; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+
+    for (const part of partsOf(message.content)) {
+      if (!isRecord(part) || part.type !== "tool-call") continue
+      const id = typeof part.id === "string" ? part.id : undefined
+      if (!id || !ledger.has(id)) continue
+
+      const before = estimateTokens(part.input, input.charsPerToken)
+      if (before <= cap) continue
+      if (capInputStrings(part.input, maxChars) === 0) continue
+
+      const after = estimateTokens(part.input, input.charsPerToken)
+      if (after >= before) continue
+      count += 1
+      saved += before - after
+    }
+  }
+
+  return { count, saved }
+}
+
+/** Replace long strings in an input tree; returns how many values changed. */
+function capInputStrings(
+  value: unknown,
+  maxChars: number,
+  seen = new WeakSet<object>(),
+  depth = 0,
+): number {
+  if (value === null || typeof value !== "object" || depth > 10 || seen.has(value)) return 0
+  seen.add(value)
+  // `truncateMiddle` spends five characters on the "\n...\n" marker, so a
+  // string only shrinks when it is longer than maxChars + 5. Replacing a
+  // shorter one would grow the input and invalidate the saved-count math.
+  const limit = maxChars + 5
+  let changed = 0
+
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const item: unknown = value[index]
+      if (typeof item === "string") {
+        if (item.length > limit) {
+          value[index] = truncateMiddle(item, maxChars)
+          changed += 1
+        }
+        continue
+      }
+      changed += capInputStrings(item, maxChars, seen, depth + 1)
+    }
+    return changed
+  }
+
+  const record = value as Record<string, unknown>
+  for (const [key, item] of Object.entries(record)) {
+    if (typeof item === "string") {
+      if (item.length > limit) {
+        record[key] = truncateMiddle(item, maxChars)
+        changed += 1
+      }
+      continue
+    }
+    changed += capInputStrings(item, maxChars, seen, depth + 1)
+  }
+  return changed
+}
+
+/**
  * Tighten the outgoing message list in place: restore committed rewrites,
  * collapse identical calls, then truncate old tool results, until the estimate
  * fits `availableTokens`. Messages are mutated because the host may pass class
@@ -1136,10 +1249,12 @@ export function fitContext(input: FitContextInput): FitContextResult {
   let deduplicated = 0
   let reasoningTrimmed = 0
   let reasoningEligible = 0
+  let reasoningNoGain = 0
   let reasoningSkipped = 0
   let reasoningSkipReasons: ReasoningSkipCounts = { signed: 0, encrypted: 0, metadata: 0, other: 0 }
   let recentCapped = 0
   let reshrunk = 0
+  let inputsTrimmed = 0
   let reapplied = 0
 
   if (input.truncateToolResults) {
@@ -1191,9 +1306,16 @@ export function fitContext(input: FitContextInput): FitContextResult {
           const trimmed = trimOldReasoning(messages, protectedFrom, input)
           reasoningTrimmed = trimmed.count
           reasoningEligible = trimmed.eligible
+          reasoningNoGain = trimmed.noGain
           reasoningSkipped = trimmed.skipped
           reasoningSkipReasons = trimmed.skipReasons
           currentTokens -= trimmed.saved
+        }
+
+        if (currentTokens > input.availableTokens && (input.maxToolInputTokens ?? 0) > 0) {
+          const capped = capToolCallInputs(messages, protectedFrom, input)
+          inputsTrimmed = capped.count
+          currentTokens -= capped.saved
         }
 
         if (currentTokens > input.availableTokens) {
@@ -1212,10 +1334,12 @@ export function fitContext(input: FitContextInput): FitContextResult {
     deduplicated,
     reasoningTrimmed,
     reasoningEligible,
+    reasoningNoGain,
     reasoningSkipped,
     reasoningSkipReasons,
     recentCapped,
     reshrunk,
+    inputsTrimmed,
     reapplied,
     protectedFrom,
     overBudget: currentTokens > input.availableTokens,

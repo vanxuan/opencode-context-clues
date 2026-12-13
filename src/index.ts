@@ -280,10 +280,12 @@ export default Plugin.define({
         let deduplicated = 0
         let reasoningTrimmed = 0
         let reasoningEligible = 0
+        let reasoningNoGain = 0
         let reasoningSkipped = 0
         let reasoningSkipReasons: ReasoningSkipCounts | undefined
         let recentCapped = 0
         let reshrunk = 0
+        let inputsTrimmed = 0
         let reapplied = 0
         let ledgerSize = 0
         let protectedFrom = 0
@@ -323,6 +325,7 @@ export default Plugin.define({
             placeholderTokens: options.placeholderTokens,
             trimReasoning: options.trimReasoning,
             maxRecentToolResultTokens: options.maxRecentToolResultTokens,
+            maxToolInputTokens: options.maxToolInputTokens,
             charsPerToken: options.charsPerToken,
             truncateToolResults: options.truncateToolResults,
             deduplicate: options.deduplicate,
@@ -360,10 +363,12 @@ export default Plugin.define({
           deduplicated = result.deduplicated
           reasoningTrimmed = result.reasoningTrimmed
           reasoningEligible = result.reasoningEligible
+          reasoningNoGain = result.reasoningNoGain
           reasoningSkipped = result.reasoningSkipped
           reasoningSkipReasons = result.reasoningSkipReasons
           recentCapped = result.recentCapped
           reshrunk = result.reshrunk
+          inputsTrimmed = result.inputsTrimmed
           reapplied = result.reapplied
           ledgerSize = ledger.rewrites.size
           protectedFrom = result.protectedFrom
@@ -431,6 +436,7 @@ export default Plugin.define({
               reasoningTrim: {
                 eligible: reasoningEligible,
                 skipped: reasoningSkipped,
+                ...(reasoningNoGain > 0 ? { noGain: reasoningNoGain } : {}),
                 ...(reasoningSkipped > 0 && reasoningSkipReasons
                   ? { skippedReasons: reasoningSkipReasons }
                   : {}),
@@ -459,6 +465,7 @@ export default Plugin.define({
           ...reasoningTrim,
           recentCapped,
           reshrunk,
+          inputsTrimmed,
           reapplied,
           ledgerSize,
           protectedFrom,
@@ -472,7 +479,7 @@ export default Plugin.define({
         }
 
         if (truncated > 0 || deduplicated > 0 || reshrunk > 0) logger.info("tightened old tool results", details)
-        else if (reasoningTrimmed > 0 || recentCapped > 0) logger.info("tightened context", details)
+        else if (reasoningTrimmed > 0 || recentCapped > 0 || inputsTrimmed > 0) logger.info("tightened context", details)
         else logger.debug("context budget checked", details)
 
         const episode = trackOverBudget(
@@ -571,6 +578,7 @@ export default Plugin.define({
       placeholderTokens: options.placeholderTokens,
       trimReasoning: options.trimReasoning,
       maxRecentToolResultTokens: options.maxRecentToolResultTokens,
+      maxToolInputTokens: options.maxToolInputTokens,
       truncateToolResults: options.truncateToolResults,
       deduplicate: options.deduplicate,
       dedupeTools: options.dedupeTools,

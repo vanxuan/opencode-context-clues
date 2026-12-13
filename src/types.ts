@@ -60,6 +60,15 @@ export interface Options {
    * deficit, never above this cap. `0` disables the pass.
    */
   readonly maxRecentToolResultTokens: number
+  /**
+   * Maximum estimated size of each string inside an old tool-call input.
+   * Only calls whose result already has a committed rewrite and that sit
+   * outside the protected tail are capped, so the pass follows the same
+   * frontier as result truncation. Long commands, edit payloads, and file
+   * contents keep their head and tail; keys and short fields are preserved.
+   * `0` disables the pass.
+   */
+  readonly maxToolInputTokens: number
   /** Master switch for request rewriting: size truncation and deduplication. */
   readonly truncateToolResults: boolean
   /** Collapse repeated calls with identical arguments and output to a pointer at the first output. */

@@ -4,6 +4,25 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.0 - 2026-12-13
+
+- **Old tool-call inputs are a size lever.** `maxToolInputTokens` (default `0`,
+  off) caps long strings inside an old tool-call input when the request is still
+  over budget after result truncation and reasoning. It only touches calls whose
+  result is already a committed stub and that sit outside the protected tail, so
+  it follows the same frontier as result truncation. A 2026-12-13 host window
+  spent 9m25s and 23 calls over the 200k ceiling with 62k tokens of tool-call
+  inputs, 18k of old results that were all below `minToolResultTokens`, and no
+  truncations left; capping the committed inputs at 128 tokens would have
+  covered the largest deficit (10,615) several times over. Keys, short values,
+  and the head and tail of a long value are preserved, so the provider still
+  receives a structurally valid input. `inputsTrimmed` reports the count.
+- **Reasoning trim accounting closes.** Parts whose marker would not be smaller
+  were counted as `eligible` but neither trimmed nor skipped, so the log showed
+  `eligible: 288, reasoningTrimmed: 267, skipped: 0` with no explanation. They
+  are now counted as `reasoningTrim.noGain`, and `eligible = trimmed + noGain`.
+- **Tests.** 134 pass.
+
 ## 0.1.9 - 2026-12-13
 
 - `npm test` works on Node 20 and on Windows shells. The previous
