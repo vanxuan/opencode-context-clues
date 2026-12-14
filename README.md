@@ -72,6 +72,13 @@ target and size `safetyTokens` for the worst case. The debug line carries
 lower `charsPerToken` for code-heavy projects, raise it when a session is
 trimmed well below the provider's reported prompt.
 
+Images and file attachments are estimated at a bounded cost, not by the length
+of their base64 URI. A screenshot counts as about 2,000 tokens; any other file
+is `max(500, uriLength / 50)` capped at 32,000. The provider charges media by
+dimensions or pages, not by bytes. Before 0.2.2 a 400 KB screenshot counted as
+about 100k text tokens, which could make the request look twice its real size
+and trigger truncation of the screenshots themselves.
+
 ## Options
 
 | Option | Default | Meaning |

@@ -111,9 +111,69 @@ export interface BudgetBreakdown {
 }
 
 /**
+ * A media part is charged by the provider's image/file pricing, not by the
+ * length of its base64 URI. Counting a 400 KB screenshot as text added about
+ * 100k estimated tokens — more than twice the real prompt — and made the
+ * budgeter truncate the screenshots themselves (2026-12-14 Magento container
+ * window: 9 batches at a 42% cache hit).
+ */
+const MEDIA_PART_TOKENS = 2_000
+const ATTACHMENT_TOKENS_PER_CHAR = 50
+const ATTACHMENT_TOKENS_MIN = 500
+const ATTACHMENT_TOKENS_MAX = 32_000
+
+function firstString(...values: readonly unknown[]): string | undefined {
+  for (const value of values) if (typeof value === "string" && value.length > 0) return value
+  return undefined
+}
+
+/**
+ * Bounded cost for an image or file attachment. Images are priced by the
+ * provider from their dimensions, so their base64 URI is not text. Other
+ * files use a conservative length-based cap because their page count is
+ * unknown. Returns `undefined` for anything that is not a media part.
+ */
+function mediaCost(value: Record<string, unknown>): number | undefined {
+  const type = value.type
+  if (type !== "file" && type !== "image" && type !== "image_url" && type !== "media") {
+    return undefined
+  }
+  const media = isRecord(value.media) ? value.media : undefined
+  const source = isRecord(media?.source) ? media.source : isRecord(value.source) ? value.source : undefined
+  const imageUrl = isRecord(value.image_url) ? value.image_url : undefined
+  const mime = firstString(
+    value.mime,
+    value.mediaType,
+    value.media_type,
+    source?.mediaType,
+    source?.media_type,
+    imageUrl?.mediaType,
+  )
+  const payload = firstString(
+    value.uri,
+    value.data,
+    value.url,
+    source?.data,
+    source?.url,
+    imageUrl?.url,
+  )
+  if (payload === undefined) return undefined
+  const image = type === "image"
+    || type === "image_url"
+    || mime?.startsWith("image/") === true
+    || payload.startsWith("data:image/")
+  if (image) return MEDIA_PART_TOKENS
+  return Math.min(
+    ATTACHMENT_TOKENS_MAX,
+    Math.max(ATTACHMENT_TOKENS_MIN, Math.ceil(payload.length / ATTACHMENT_TOKENS_PER_CHAR)),
+  )
+}
+
+/**
  * Estimate tokens without a tokenizer. It is deliberately conservative for
  * mixed prose and code: string length divided by `charsPerToken`, plus small
- * structural overhead. Cycles are ignored.
+ * structural overhead. Media and file parts get a bounded cost instead of the
+ * base64 URI length. Cycles are ignored.
  */
 export function estimateTokens(value: unknown, charsPerToken = 4): number {
   const ratio = charsPerToken > 0 ? charsPerToken : 4
@@ -132,6 +192,9 @@ export function estimateTokens(value: unknown, charsPerToken = 4): number {
     if (Array.isArray(current)) {
       return 2 + current.reduce<number>((total, item) => total + walk(item, depth + 1), 0)
     }
+
+    const media = mediaCost(current as Record<string, unknown>)
+    if (media !== undefined) return media + 8
 
     let total = 2
     for (const [key, item] of Object.entries(current as Record<string, unknown>)) {

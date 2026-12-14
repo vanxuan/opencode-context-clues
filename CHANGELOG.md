@@ -4,6 +4,28 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.2 - 2026-12-14
+
+- **Media parts are not base64 text.** `estimateTokens` counted the `data:`
+  URI of a screenshot or file attachment as ordinary text. In the 2026-12-14
+  Magento container window (`/tmp/context-clues.log`, 542 requests, 5 sessions),
+  `ses_d8d1e7bb…` read 4 screenshots (398 KB of base64) and the request at
+  `04:58:37Z` was estimated at 189,920 tokens while the provider reported
+  88,208. The same session added 9 truncation batches at a **42.4% cache hit**
+  (558,298 uncached tokens, 59% of its 951,193 uncached total) and eventually
+  stubbed the screenshots. A second session with 3 images showed the same
+  pattern (2 batches at 42.2%); sessions without images tracked the estimate at
+  0.88-1.0. Images now cost a bounded 2,000 tokens each; other files are
+  `max(500, uriLength / 50)`, capped at 32,000. This also fixes the false
+  "over the ceiling" warning for image-heavy sessions.
+- **Estimate drift remains documented.** The text-only session `ses_da7413…`
+  estimated 206k-220k against a real 160k-170k prompt (ratio 0.776) with
+  `charsPerToken: 4`, so its 45-call episode and shutdown warning are
+  estimate-driven; tune `charsPerToken` per project or compact. The
+  `maxToolInputTokens` lever was `0` for that setup and is now `128` in the
+  container's settings; it would have addressed the 60-65k tool-call inputs.
+- **Tests.** 137 pass.
+
 ## 0.2.1 - 2026-12-14
 
 - **Truncation fills a batch of headroom.** Result truncation is evaluated from

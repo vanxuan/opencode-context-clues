@@ -53,6 +53,59 @@ test("estimateTokens handles strings, structures, and empty values", () => {
   assert.ok(estimateTokens(["abcd", "efgh"], 4) >= 2)
 })
 
+test("counts screenshots and attachments as media, not as base64 text", () => {
+  const uri = `data:image/png;base64,${"A".repeat(400_000)}`
+  const result: ToolResultValue = {
+    type: "content",
+    value: [
+      { type: "text", text: "Image read successfully" },
+      { type: "file", uri, mime: "image/png", name: "screen.png" },
+    ],
+  }
+  const messages: RequestMessage[] = [
+    { role: "tool", content: [{ type: "tool-result", id: "img", name: "read", result }] },
+  ]
+
+  // The URI alone is 100k estimated tokens; the part is one screenshot.
+  assert.ok(estimateTokens(uri, 4) > 90_000)
+  assert.ok(estimateMessages(messages, 4) < 3_000)
+  assert.ok(estimateTokens({ type: "file", uri, mime: "image/png" }, 4) < 3_000)
+
+  const media = {
+    type: "media",
+    media: { source: { type: "base64", data: "A".repeat(200_000), mediaType: "image/jpeg" } },
+  }
+  assert.ok(estimateTokens(media, 4) < 3_000)
+
+  const pdf = { type: "file", uri: `data:application/pdf;base64,${"A".repeat(400_000)}`, mime: "application/pdf" }
+  assert.ok(estimateTokens(pdf, 4) <= 32_000)
+})
+
+test("does not truncate a request whose size is an image attachment", () => {
+  const uri = `data:image/png;base64,${"A".repeat(400_000)}`
+  const result: ToolResultValue = {
+    type: "content",
+    value: [{ type: "file", uri, mime: "image/png", name: "screen.png" }],
+  }
+  const image: RequestMessage = {
+    role: "tool",
+    content: [{ type: "tool-result", id: "img", name: "read", result }],
+  }
+  const messages = [image, textMessage("current task")]
+  const result2 = fitContext({
+    messages,
+    availableTokens: 100_000,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+  })
+
+  assert.equal(result2.overBudget, false)
+  assert.equal(result2.truncated, 0)
+  assert.equal(messages[0], image)
+})
+
 test("leaves messages unchanged when they fit", () => {
   const messages = [toolMessage("old", "shell", "small"), textMessage("hello")]
   const before = estimateMessages(messages, 4)
