@@ -652,9 +652,9 @@ const DEFAULT_PLACEHOLDER_TOKENS = 64
  * next request only covers the new deficit, it truncates the following result
  * and invalidates almost the whole prefix again. The 2026-12-14 host window
  * showed seven such requests at 0.5-7.6% cache hit (1.71M uncached tokens,
- * 85% of the session's total) while every request that only replayed the
- * ledger hit 99%. Filling a small batch in one pass moves that early frontier
- * once per batch instead of once per request.
+ * 85% of the session's total) while non-truncation requests in the same
+ * window hit 99% or better. Filling a small batch in one pass moves that early
+ * frontier once per batch instead of once per request.
  */
 const TRUNCATE_HEADROOM_RATIO = 0.05
 const TRUNCATE_HEADROOM_MAX = 10_000

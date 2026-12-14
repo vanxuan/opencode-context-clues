@@ -158,7 +158,8 @@ exact deficit. Truncation rewrites the *oldest* eligible result, so each new
 truncation shifts the provider's cached prefix near the start of the prompt. A
 2026-12-14 field window had seven requests that added a truncation at 0.5-7.6%
 cache hit (1.71M uncached prompt tokens, 85% of the session's total), while
-every request that only replayed the ledger hit 99%. The sweep now frees about
+non-truncation requests in the same window hit 99% or better. The sweep now
+frees about
 5% of the message budget (capped at 10,000 tokens) in one pass, so the early
 frontier moves once per batch rather than once per request; oldest-first order
 is unchanged.

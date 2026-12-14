@@ -12,8 +12,8 @@ notes; 0.1.8 is the first commit.
   changed the prompt near its start, so the provider reprocessed almost the
   entire prefix. A 2026-12-14 field window (131 requests) had seven
   truncation-adding requests at 0.5-7.6% cache hit and 1.71M uncached prompt
-  tokens — 85% of the session's 2.02M uncached total — while the 124 requests
-  that only replayed the ledger stayed at 99% or better. The sweep now stops
+  tokens — 85% of the session's 2.02M uncached total — while non-truncation
+  requests in the same window stayed at 99% or better. The sweep now stops
   about 5% of the message budget below the ceiling (capped at 10,000 tokens),
   so one batch covers several requests. Oldest-first order and the `truncated`
   count are unchanged; `afterTokens` can now sit below the budget after a
