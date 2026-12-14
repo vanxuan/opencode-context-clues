@@ -645,6 +645,20 @@ function truncateMiddle(text: string, maxChars: number): string {
 
 const DEFAULT_PLACEHOLDER_TOKENS = 64
 
+/**
+ * A truncation pass stops a little below the budget instead of at the exact
+ * deficit. Truncation changes the *oldest* eligible result, so each extension
+ * shifts the provider's cached prefix near the start of the prompt; if the
+ * next request only covers the new deficit, it truncates the following result
+ * and invalidates almost the whole prefix again. The 2026-12-14 host window
+ * showed seven such requests at 0.5-7.6% cache hit (1.71M uncached tokens,
+ * 85% of the session's total) while every request that only replayed the
+ * ledger hit 99%. Filling a small batch in one pass moves that early frontier
+ * once per batch instead of once per request.
+ */
+const TRUNCATE_HEADROOM_RATIO = 0.05
+const TRUNCATE_HEADROOM_MAX = 10_000
+
 /** First file path from the call, shortened for a compact log/context label. */
 function pathLabel(part: ToolResultPart, input: FitContextInput): string | undefined {
   const call = input.toolCalls?.get(part.id)
@@ -1244,6 +1258,11 @@ export function fitContext(input: FitContextInput): FitContextResult {
     input.keepRecentTokens ?? 0,
     input.charsPerToken,
   )
+  const headroom = Math.min(
+    TRUNCATE_HEADROOM_MAX,
+    Math.max(0, Math.floor(input.availableTokens * TRUNCATE_HEADROOM_RATIO)),
+  )
+  const truncateTo = Math.max(0, input.availableTokens - headroom)
   let currentTokens = beforeTokens
   let truncated = 0
   let deduplicated = 0
@@ -1275,7 +1294,7 @@ export function fitContext(input: FitContextInput): FitContextResult {
           if (!message) continue
 
           for (const part of partsOf(message.content)) {
-            if (currentTokens <= input.availableTokens) break outer
+            if (currentTokens <= truncateTo) break outer
             if (!isToolResultPart(part)) continue
             if (input.ledger?.has(part.id)) continue
             if (isProtected(part, input)) continue

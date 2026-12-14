@@ -49,7 +49,8 @@ For every model dispatch it:
 3. Applies `softCeiling` (or the model-specific `softCeilings` override), so the request is capped well below the model window.
 4. Estimates the fixed system and tool-definition cost.
 5. When over budget, collapses older copies of identical tool calls, then
-   truncates old tool-result values until the request fits.
+   truncates a batch of old tool-result values until the request fits with a
+   small headroom.
 6. In `last-resort` mode, also replaces old reasoning and finally caps an
    oversized protected-tail result; both passes run only after tool-result
    truncation failed. A still-over request first compacts old committed caps
@@ -151,6 +152,16 @@ committed placeholders, and structural overhead. The categories sum to the
 post-prune message estimate (`afterTokens`); adding `fixed` gives the whole
 request. `ceilingKind` distinguishes a soft-ceiling miss from a hard-ceiling
 miss; the former logs at `info`, the latter at `warn`.
+
+The regular truncation sweep fills a small headroom instead of stopping at the
+exact deficit. Truncation rewrites the *oldest* eligible result, so each new
+truncation shifts the provider's cached prefix near the start of the prompt. A
+2026-12-14 field window had seven requests that added a truncation at 0.5-7.6%
+cache hit (1.71M uncached prompt tokens, 85% of the session's total), while
+every request that only replayed the ledger hit 99%. The sweep now frees about
+5% of the message budget (capped at 10,000 tokens) in one pass, so the early
+frontier moves once per batch rather than once per request; oldest-first order
+is unchanged.
 
 The last-resort passes run only after the regular truncation sweep has no
 eligible results left. If the sweep has nothing to do because every old result

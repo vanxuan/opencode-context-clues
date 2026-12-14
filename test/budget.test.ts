@@ -102,6 +102,33 @@ test("truncates the oldest tool result and leaves recent messages alone", () => 
   assert.equal(kept.result.value, big())
 })
 
+test("truncates a batch below the budget instead of one result per request", () => {
+  const old = Array.from({ length: 20 }, (_, index) =>
+    toolMessage(`old-${index}`, "shell", "x".repeat(1_000)))
+  const recent = textMessage("current task")
+  const messages = [...old, recent]
+  const before = estimateMessages(messages, 4)
+  const available = before - 50
+  const result = fitContext({
+    messages,
+    availableTokens: available,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+  })
+
+  assert.ok(result.truncated >= 2)
+  assert.ok(result.afterTokens <= available)
+  // The pass leaves headroom for the next requests instead of stopping at the
+  // exact deficit, and it still takes the oldest results first.
+  assert.ok(result.afterTokens <= available - 100)
+  assert.match(String(partOf(old[0]!).result.value), /context-clues/)
+  assert.match(String(partOf(old[1]!).result.value), /context-clues/)
+  assert.equal(partOf(old.at(-1)!).result.value, "x".repeat(1_000))
+  assert.equal(messages.at(-1), recent)
+})
+
 test("preserves a content result envelope while replacing its value", () => {
   const message = toolMessage("content-1", "read", big(), "content")
   const result = fitContext({
