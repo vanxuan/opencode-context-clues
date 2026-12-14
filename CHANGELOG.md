@@ -4,6 +4,35 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.3 - 2026-12-14
+
+- **The truncation batch was still undersized for high-throughput sessions.**
+  The 2026-12-14 Magento container window (`/tmp/context-clues.log`, 440
+  records, 436 requests, 2 sessions, all 0.2.2) was clean: zero over-budget
+  requests, zero `warn`/`error`, and every accounting invariant held. It did
+  show that the 0.2.1 5% headroom is consumed by roughly one response in a
+  busy session: 13 batches truncated 176 results, but the 13 requests that ran
+  a batch hit only **0.4-84.7% cache** and carried **70%** of the window's
+  2.36M uncached prompt tokens. `ses_d8c7afe6…` (303 requests) spent 1.29M of
+  its 1.61M uncached tokens (80%) on 11 batch requests; normal requests hit
+  99.3%. `ses_d8c16e14…` (133 requests) fired two batches **107 seconds apart**
+  (4 and 13 results) at 0.4% cache each, 359k of its 752k uncached tokens.
+  Five percent was one batch per ~10k of growth.
+- **Ten percent (20k cap).** The sweep now leaves 10% of the available budget
+  (capped at 20,000 tokens) instead of 5% (capped at 10,000). At the 186.7k
+  available budget in this window that is 18.7k instead of 9.3k, roughly
+  halving the number of batches; the extra old results are beyond
+  `keepRecentTokens` and would have been truncated at the next batch anyway.
+  Oldest-first order is unchanged. Every request line now reports the
+  computed `headroomTokens`.
+- **Estimate tracking.** The text estimator ran at 1.048 and 1.058 of the
+  provider's actual prompt tokens in the two sessions, so the 0.2.2 bound did
+  not disturb the text path. Neither session had image or file parts, so the
+  media estimate itself was not re-exercised in this window.
+- **Validation.** 138 tests on Node 20 and 24. The new batch test lands at
+  `afterTokens` ~72k for an 80k budget with 10%, and fails at the old 5%
+  (the assertion expects at most 73k).
+
 ## 0.2.2 - 2026-12-14
 
 - **Media parts are not base64 text.** `estimateTokens` counted the `data:`

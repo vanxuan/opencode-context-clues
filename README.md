@@ -160,16 +160,20 @@ post-prune message estimate (`afterTokens`); adding `fixed` gives the whole
 request. `ceilingKind` distinguishes a soft-ceiling miss from a hard-ceiling
 miss; the former logs at `info`, the latter at `warn`.
 
-The regular truncation sweep fills a small headroom instead of stopping at the
+The regular truncation sweep fills a headroom instead of stopping at the
 exact deficit. Truncation rewrites the *oldest* eligible result, so each new
 truncation shifts the provider's cached prefix near the start of the prompt. A
 2026-12-14 field window had seven requests that added a truncation at 0.5-7.6%
 cache hit (1.71M uncached prompt tokens, 85% of the session's total), while
-non-truncation requests in the same window hit 99% or better. The sweep now
-frees about
-5% of the message budget (capped at 10,000 tokens) in one pass, so the early
-frontier moves once per batch rather than once per request; oldest-first order
-is unchanged.
+non-truncation requests in the same window hit 99% or better. That led to the
+batch in 0.2.1. A second 2026-12-14 window (the Magento container, 436
+requests) showed that 5% was still only one batch per ~10k of growth: the 13
+batch requests hit 0.4-84.7% cache and carried 70% of the window's uncached
+tokens, and one session needed two batches 107 seconds apart. The sweep now
+frees about 10% of the message budget (capped at 20,000 tokens) in one pass, so
+the early frontier moves roughly half as often; oldest-first order is
+unchanged. The extra old results are beyond `keepRecentTokens` and would have
+been truncated at the next batch anyway.
 
 The last-resort passes run only after the regular truncation sweep has no
 eligible results left. If the sweep has nothing to do because every old result
@@ -238,8 +242,8 @@ log file can be attributed across worktrees and host restarts. Per request,
 without a rewrite, `tightened old tool results` when result truncation,
 deduplication, or old-stub compaction ran, and `tightened context` when only the
 last-resort reasoning, tool-input, or recent-result pass ran. Each line carries
-`messages`, `systemParts`, and `toolCount` so a fixed-cost estimate can be
-compared with the request that produced it. Besides the `residual` breakdown, the line carries a
+`messages`, `systemParts`, `toolCount`, and `headroomTokens` so a fixed-cost
+estimate, the batch target, and the request that produced them can be compared. Besides the `residual` breakdown, the line carries a
 `diagnostics` block with counts and the five largest tool results:
 
 ```json

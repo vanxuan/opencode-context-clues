@@ -276,6 +276,7 @@ export default Plugin.define({
 
         const beforeTokens = estimateMessages(event.messages, options.charsPerToken)
         let afterTokens = beforeTokens
+        let headroomTokens = 0
         let truncated = 0
         let deduplicated = 0
         let reasoningTrimmed = 0
@@ -359,6 +360,7 @@ export default Plugin.define({
               : undefined,
           })
           afterTokens = result.afterTokens
+          headroomTokens = result.headroomTokens
           truncated = result.truncated
           deduplicated = result.deduplicated
           reasoningTrimmed = result.reasoningTrimmed
@@ -456,6 +458,7 @@ export default Plugin.define({
           available,
           beforeTokens,
           afterTokens,
+          headroomTokens,
           totalTokens,
           excessTokens,
           overBudget,

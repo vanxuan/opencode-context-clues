@@ -182,6 +182,31 @@ test("truncates a batch below the budget instead of one result per request", () 
   assert.equal(messages.at(-1), recent)
 })
 
+test("fills about a tenth of the available budget in one batch", () => {
+  const old = Array.from({ length: 120 }, (_, index) =>
+    toolMessage(`old-${index}`, "shell", "x".repeat(4_000)))
+  const recent = textMessage("current task")
+  const messages = [...old, recent]
+  const available = 80_000
+  const result = fitContext({
+    messages,
+    availableTokens: available,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+  })
+
+  // 120 old results are ~121k tokens; a 10% headroom should land near 72k,
+  // while the old 5% target stopped near 76k.
+  assert.equal(result.overBudget, false)
+  assert.equal(result.headroomTokens, 8_000)
+  assert.ok(result.truncated >= 30)
+  assert.ok(result.afterTokens <= available - 7_000, `after ${result.afterTokens}`)
+  assert.equal(partOf(old.at(-1)!).result.value, "x".repeat(4_000))
+  assert.equal(messages.at(-1), recent)
+})
+
 test("preserves a content result envelope while replacing its value", () => {
   const message = toolMessage("content-1", "read", big(), "content")
   const result = fitContext({

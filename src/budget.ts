@@ -61,6 +61,8 @@ export interface FitContextInput {
 export interface FitContextResult {
   readonly beforeTokens: number
   readonly afterTokens: number
+  /** Room the truncation pass tried to leave below `availableTokens`. */
+  readonly headroomTokens: number
   readonly truncated: number
   readonly deduplicated: number
   /** Old reasoning parts replaced with a marker on this request. */
@@ -716,11 +718,17 @@ const DEFAULT_PLACEHOLDER_TOKENS = 64
  * and invalidates almost the whole prefix again. The 2026-12-14 host window
  * showed seven such requests at 0.5-7.6% cache hit (1.71M uncached tokens,
  * 85% of the session's total) while non-truncation requests in the same
- * window hit 99% or better. Filling a small batch in one pass moves that early
+ * window hit 99% or better. Filling a batch in one pass moves that early
  * frontier once per batch instead of once per request.
+ *
+ * Five percent was still one batch per ~10k of growth. The 2026-12-14 Magento
+ * container window (436 requests, 0.2.2) fired 13 batches; the batch requests
+ * hit 0.4-84.7% cache and carried 70% of the window's uncached tokens, and one
+ * session needed two batches 107 seconds apart. Ten percent (capped at 20k)
+ * roughly halves the number of batches at the same ceiling.
  */
-const TRUNCATE_HEADROOM_RATIO = 0.05
-const TRUNCATE_HEADROOM_MAX = 10_000
+const TRUNCATE_HEADROOM_RATIO = 0.10
+const TRUNCATE_HEADROOM_MAX = 20_000
 
 /** First file path from the call, shortened for a compact log/context label. */
 function pathLabel(part: ToolResultPart, input: FitContextInput): string | undefined {
@@ -1412,6 +1420,7 @@ export function fitContext(input: FitContextInput): FitContextResult {
   return {
     beforeTokens,
     afterTokens: currentTokens,
+    headroomTokens: headroom,
     truncated,
     deduplicated,
     reasoningTrimmed,
