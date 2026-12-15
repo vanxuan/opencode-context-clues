@@ -81,6 +81,92 @@ test("counts screenshots and attachments as media, not as base64 text", () => {
   assert.ok(estimateTokens(pdf, 4) <= 32_000)
 })
 
+test("does not count encrypted reasoning metadata as text", () => {
+  const encrypted = {
+    type: "reasoning",
+    text: "short plain reasoning",
+    providerMetadata: {
+      native: {
+        reasoningField: "reasoning_content",
+        reasoningDetails: [{
+          type: "reasoning.encrypted",
+          data: "A".repeat(400_000),
+          format: "openai-responses-v1",
+        }],
+      },
+    },
+  }
+  const before = estimateTokens(encrypted, 4)
+
+  // The blob alone would be 100k tokens at charsPerToken 4; a reasoning part
+  // with a short text should stay tiny. It is replayed as opaque metadata, not
+  // text (2026-12-15 big-pickle session: 244k estimated vs ~85k actual).
+  assert.ok(before < 200, `estimate ${before}`)
+  assert.ok(estimateMessages([{ role: "assistant", content: [encrypted] }], 4) < 220)
+
+  // A top-level encrypted field on a reasoning part is opaque too.
+  const topLevel = { type: "reasoning", text: "short", encrypted: "A".repeat(200_000) }
+  assert.ok(estimateTokens(topLevel, 4) < 100)
+})
+
+test("still counts text replayed through reasoning metadata and ignores signatures", () => {
+  const metadataText = {
+    type: "reasoning",
+    text: "",
+    providerMetadata: {
+      openrouter: {
+        reasoningDetails: [
+          { type: "reasoning.text", text: "t".repeat(40_000), signature: "s".repeat(100_000) },
+        ],
+      },
+    },
+  }
+  const tokens = estimateTokens(metadataText, 4)
+  // The 40k-char text is 10k tokens; the 100k-char signature is not.
+  assert.ok(tokens >= 10_000, `estimate ${tokens}`)
+  assert.ok(tokens < 11_000, `estimate ${tokens}`)
+
+  const signatures = {
+    type: "reasoning",
+    text: "short",
+    providerMetadata: {
+      anthropic: { signature: "s".repeat(100_000) },
+      google: { thoughtSignature: "g".repeat(100_000) },
+      native: { reasoningEncryptedContent: "c".repeat(100_000), reasoningOpaque: "o".repeat(100_000) },
+    },
+  }
+  assert.ok(estimateTokens(signatures, 4) < 200)
+})
+
+test("does not truncate a request whose size comes from encrypted reasoning metadata", () => {
+  const old = Array.from({ length: 20 }, (_, index) =>
+    toolMessage(`old-${index}`, "shell", "x".repeat(4_000)))
+  const encrypted = reasoningMessage("short reasoning", {
+    providerMetadata: {
+      native: {
+        reasoningField: "reasoning_content",
+        reasoningDetails: [{ type: "reasoning.encrypted", data: "A".repeat(400_000) }],
+      },
+    },
+  })
+  const recent = textMessage("current task")
+  const messages = [...old, encrypted, recent]
+  const result = fitContext({
+    messages,
+    availableTokens: 60_000,
+    keepRecentMessages: 2,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    trimReasoning: "last-resort",
+  })
+
+  assert.equal(result.overBudget, false)
+  assert.equal(result.truncated, 0)
+  assert.equal(result.reasoningTrimmed, 0)
+  assert.equal(partOf(old[0]!).result.value, "x".repeat(4_000))
+})
+
 test("does not truncate a request whose size is an image attachment", () => {
   const uri = `data:image/png;base64,${"A".repeat(400_000)}`
   const result: ToolResultValue = {

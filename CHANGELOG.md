@@ -4,6 +4,47 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.5 - 2026-12-15
+
+- **Encrypted reasoning metadata was counted as text.** The 2026-12-15 Magento
+  container window after the 0.2.4 reload (`/tmp/context-clues.log`, 282
+  requests in four sessions, all 0.2.4) was clean on accounting: every
+  invariant held, zero over-budget requests in the deepseek session, and the
+  text estimate tracked provider prompt tokens at **0.994** (median 0.987).
+- **The 20% batch validation held.** `ses_d876302e1ffe9AwwIEcB9i52dv`
+  (`deepseek-v4.1-flash`, 113 requests, 17.9M prompt tokens, 95.07% cache)
+  fired **4 batches** truncating 92 results, against 11 batches in 202 requests
+  on 0.2.3. The 4 batch requests carried 534,222 of the session's 884,120
+  uncached tokens (60.4%, down from 76%) and 13.1% of its total first-token
+  time; batch TTFT median was 10.7s against 2.47s for normal requests. Batches
+  hit 0.4%, 10.4%, 18.9%, and 37.0% cache as the oldest-first frontier moved.
+- **A false over-budget storm on `big-pickle`.** The other 167-request session
+  (`ses_d88101f21ffepRAcFrD7W3ctfu`, `opencode/big-pickle`, hard ceiling
+  135,424) sent 140 requests over budget from 08:36:26Z to 08:58:13Z, growing
+  to 243,640 estimated tokens with 108,216 excess, and logged 6 warnings
+  (`overCalls` 1/25/50/75/100/125; `longEpisode` from call 50). The actual
+  provider prompts were far smaller: max **84,830 tokens** on a 160k-input
+  model, and the weighted estimate was **3.49x** the actual prompt (33.5M vs
+  9.6M). The cause was `diagnostics.envelope` = 166,391 tokens: 91 reasoning
+  parts carried `providerMetadata` `reasoning.encrypted` detail blobs
+  (553,352 chars, ~140k tokens at `charsPerToken: 4`) that `estimateTokens`
+  walked as text. The phantom size forced two false truncation batches (19 and
+  13 old results when actual prompts were ~29k and ~24k), later caps/compaction
+  (133 new ledger entries, `inputsTrimmed` 6, repeated `recentCapped`/
+  `reshrunk`), and 19 unnecessary last-resort reasoning trims; the workspace
+  then hit its free usage limit at the end of the log.
+- **Fix.** `estimateTokens` skips opaque provider-owned metadata: top-level
+  `encrypted`/`signature` on reasoning parts, `reasoning.encrypted` detail
+  `data`, and `signature`/`reasoningEncryptedContent`/`reasoningOpaque`/
+  `thoughtSignature`/`redactedData`/`encrypted` fields inside
+  `providerMetadata`. Text-bearing metadata (`reasoningDetails[].text` /
+  `.summary`) is still counted, and envelope accounting balances as before.
+- **Validation.** 141 tests on Node 20 and 24. New tests expect a reasoning
+  part with a 400 KB encrypted blob to estimate under 200 tokens, verify
+  metadata text is counted while signatures are not, and confirm `fitContext`
+  does not truncate a request whose only excess is encrypted metadata; the
+  regression test fails on the old estimator (`overBudget` true, truncated).
+
 ## 0.2.4 - 2026-12-15
 
 - **Ten percent was still undersized for bursty sessions.** The 2026-12-15

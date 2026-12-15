@@ -79,6 +79,16 @@ dimensions or pages, not by bytes. Before 0.2.2 a 400 KB screenshot counted as
 about 100k text tokens, which could make the request look twice its real size
 and trigger truncation of the screenshots themselves.
 
+Opaque reasoning metadata is not counted as text either. Providers attach
+encrypted reasoning blobs, signatures, and redacted data to reasoning parts;
+they are replayed verbatim but are not billed as text. The estimator skips
+`reasoning.encrypted` detail data and opaque fields such as `signature`,
+`reasoningEncryptedContent`, `reasoningOpaque`, and `thoughtSignature`, while
+still counting reasoning text replayed through `reasoningDetails[].text` or
+`.summary`. Before 0.2.5 a `big-pickle` session with 91 encrypted reasoning
+blobs counted about 140k phantom tokens (244k estimated against an ~85k actual
+prompt), which triggered false truncation and 140 false over-budget requests.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -177,7 +187,10 @@ uncached prompt tokens, and took a median 18s to first token against 1.8s for
 normal requests. The sweep now frees about 20% of the message budget (capped at
 40,000 tokens) in one pass, roughly halving the batch count again; oldest-first
 order is unchanged. The extra old results are beyond `keepRecentTokens` and
-would have been truncated at the next batch anyway.
+would have been truncated at the next batch anyway. The first 0.2.4 window (a
+113-request deepseek session) fired 4 batches truncating 92 results, carrying
+60% of its 884k uncached tokens and 13% of its first-token time, and the
+estimate tracked actual prompt tokens at 0.994.
 
 The last-resort passes run only after the regular truncation sweep has no
 eligible results left. If the sweep has nothing to do because every old result

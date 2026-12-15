@@ -172,16 +172,41 @@ function mediaCost(value: Record<string, unknown>): number | undefined {
 }
 
 /**
+ * Opaque provider-owned replay fields are not prompt text. Providers attach
+ * encrypted reasoning blobs, signatures, and redacted data to reasoning parts;
+ * they are replayed verbatim but are not billed as text tokens. Counting them
+ * at `charsPerToken` added ~140k phantom tokens to a 2026-12-15 big-pickle
+ * session (244k estimated against an ~85k actual prompt), which forced false
+ * truncation and 140 false over-budget requests. Text-bearing metadata
+ * (`reasoningDetails[].text` / `.summary`) is still counted; only the opaque
+ * fields are skipped. The 2026-12-14 media bound is the same idea.
+ */
+const OPAQUE_METADATA_KEYS = new Set([
+  "signature",
+  "reasoningEncryptedContent",
+  "reasoningOpaque",
+  "thoughtSignature",
+  "redactedData",
+  "encrypted",
+])
+
+function isOpaqueMetadataField(container: Record<string, unknown>, key: string): boolean {
+  if (OPAQUE_METADATA_KEYS.has(key)) return true
+  return key === "data" && container.type === "reasoning.encrypted"
+}
+
+/**
  * Estimate tokens without a tokenizer. It is deliberately conservative for
  * mixed prose and code: string length divided by `charsPerToken`, plus small
  * structural overhead. Media and file parts get a bounded cost instead of the
- * base64 URI length. Cycles are ignored.
+ * base64 URI length; opaque reasoning metadata is skipped for the same reason.
+ * Cycles are ignored.
  */
 export function estimateTokens(value: unknown, charsPerToken = 4): number {
   const ratio = charsPerToken > 0 ? charsPerToken : 4
   const seen = new WeakSet<object>()
 
-  const walk = (current: unknown, depth: number): number => {
+  const walk = (current: unknown, depth: number, inMetadata = false): number => {
     if (typeof current === "string") return Math.ceil(current.length / ratio)
     if (current === null || current === undefined) return 0
     if (typeof current === "number" || typeof current === "boolean" || typeof current === "bigint") {
@@ -192,15 +217,28 @@ export function estimateTokens(value: unknown, charsPerToken = 4): number {
 
     seen.add(current)
     if (Array.isArray(current)) {
-      return 2 + current.reduce<number>((total, item) => total + walk(item, depth + 1), 0)
+      return 2 + current.reduce<number>((total, item) => total + walk(item, depth + 1, inMetadata), 0)
     }
 
-    const media = mediaCost(current as Record<string, unknown>)
+    const record = current as Record<string, unknown>
+    const media = mediaCost(record)
     if (media !== undefined) return media + 8
 
+    const reasoning = isReasoningPart(record)
     let total = 2
-    for (const [key, item] of Object.entries(current as Record<string, unknown>)) {
-      total += Math.ceil(key.length / ratio) + walk(item, depth + 1)
+    for (const [key, item] of Object.entries(record)) {
+      const keyCost = Math.ceil(key.length / ratio)
+      if (typeof item === "string" && item.length > 0) {
+        if (inMetadata && isOpaqueMetadataField(record, key)) {
+          total += keyCost
+          continue
+        }
+        if (!inMetadata && reasoning && (key === "encrypted" || key === "signature")) {
+          total += keyCost
+          continue
+        }
+      }
+      total += keyCost + walk(item, depth + 1, inMetadata || key === "providerMetadata")
     }
     return total
   }
