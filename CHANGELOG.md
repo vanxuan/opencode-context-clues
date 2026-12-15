@@ -4,6 +4,42 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.4 - 2026-12-15
+
+- **Ten percent was still undersized for bursty sessions.** The 2026-12-15
+  Magento container window (`/tmp/context-clues.log`, 226 records, all 0.2.3)
+  was clean on accounting: one 202-request session plus three small sessions
+  (11 requests), zero over-budget requests, zero `warn`/`error`, and every
+  invariant held. The text estimate ran 3.8% high against the provider's
+  prompt tokens (weighted 1.038). The batch problem got worse, not better:
+  11 batches truncated 202 results, the 11 batch requests averaged only
+  **30.4% cache hit** and carried **1,328,507 of the session's 1,747,909
+  uncached prompt tokens (76%)**, and they took a median **18.0s to first
+  token** against **1.75s** for normal requests (average 17.1s vs 1.9s).
+- **Why 10% lost.** Request growth was median 1.0k, p90 4.8k, p99 12.0k, max
+  18.0k tokens (cumulative 421k over 201 steps), so the 18.7k headroom at a
+  186.7k budget was consumed every 7-14 requests during active work. The first
+  three batches changed results near the very start of the prompt and hit
+  0.3% cache; later batches hit 14-81% as the oldest-first frontier advanced.
+- **Fix: 20% (40k cap).** The sweep now leaves 20% of the available budget,
+  capped at 40,000 tokens (was 10% / 20,000). At this window's 186.7k budget
+  that is 37.3k instead of 18.7k. Replaying the window's growth against the
+  observed truncation savings puts the batch count at about 6 instead of 11 and
+  cuts batch uncached tokens by roughly a third (a 25% ratio simulates at 5
+  batches, so returns diminish past 20%). Oldest-first order is unchanged; the
+  extra old results are beyond `keepRecentTokens` and would have been truncated
+  at a later batch anyway.
+- **Last-resort passes still parked.** `trimReasoning: "last-resort"` and
+  `maxToolInputTokens: 128` did not fire (`reasoningTrimmed`/`inputsTrimmed`
+  stayed 0) because truncation always found old results to cut. By the end,
+  reasoning was 67,896 tokens (39% of the post-prune estimate) and tool-call
+  inputs 28,613, against 13,215 old results and 202 committed stubs; the next
+  overflow will exhaust the remaining small eligible results and exercise the
+  one-pass reasoning trim.
+- **Validation.** 138 tests on Node 20 and 24. The batch test now expects a
+  16k headroom on an 80k budget (`afterTokens` <= 65k, >= 55 results) and fails
+  on the old 10% constant (`headroomTokens` was 8,000).
+
 ## 0.2.3 - 2026-12-14
 
 - **The truncation batch was still undersized for high-throughput sessions.**

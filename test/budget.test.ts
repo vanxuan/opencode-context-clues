@@ -182,7 +182,7 @@ test("truncates a batch below the budget instead of one result per request", () 
   assert.equal(messages.at(-1), recent)
 })
 
-test("fills about a tenth of the available budget in one batch", () => {
+test("fills about a fifth of the available budget in one batch", () => {
   const old = Array.from({ length: 120 }, (_, index) =>
     toolMessage(`old-${index}`, "shell", "x".repeat(4_000)))
   const recent = textMessage("current task")
@@ -197,12 +197,12 @@ test("fills about a tenth of the available budget in one batch", () => {
     truncateToolResults: true,
   })
 
-  // 120 old results are ~121k tokens; a 10% headroom should land near 72k,
-  // while the old 5% target stopped near 76k.
+  // 120 old results are ~121k tokens; a 20% headroom should land near 64k,
+  // while the old 10% target stopped near 72k.
   assert.equal(result.overBudget, false)
-  assert.equal(result.headroomTokens, 8_000)
-  assert.ok(result.truncated >= 30)
-  assert.ok(result.afterTokens <= available - 7_000, `after ${result.afterTokens}`)
+  assert.equal(result.headroomTokens, 16_000)
+  assert.ok(result.truncated >= 55)
+  assert.ok(result.afterTokens <= available - 15_000, `after ${result.afterTokens}`)
   assert.equal(partOf(old.at(-1)!).result.value, "x".repeat(4_000))
   assert.equal(messages.at(-1), recent)
 })

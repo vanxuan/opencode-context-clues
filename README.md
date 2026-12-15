@@ -169,11 +169,15 @@ non-truncation requests in the same window hit 99% or better. That led to the
 batch in 0.2.1. A second 2026-12-14 window (the Magento container, 436
 requests) showed that 5% was still only one batch per ~10k of growth: the 13
 batch requests hit 0.4-84.7% cache and carried 70% of the window's uncached
-tokens, and one session needed two batches 107 seconds apart. The sweep now
-frees about 10% of the message budget (capped at 20,000 tokens) in one pass, so
-the early frontier moves roughly half as often; oldest-first order is
-unchanged. The extra old results are beyond `keepRecentTokens` and would have
-been truncated at the next batch anyway.
+tokens, and one session needed two batches 107 seconds apart. The sweep moved
+to 10% (20,000-token cap) in 0.2.3. A third window (the same container, 2026-12-15,
+202 requests in one session) showed 10% was still consumed every 7-14 requests:
+11 batch requests averaged 30.4% cache hit, carried 76% of the session's
+uncached prompt tokens, and took a median 18s to first token against 1.8s for
+normal requests. The sweep now frees about 20% of the message budget (capped at
+40,000 tokens) in one pass, roughly halving the batch count again; oldest-first
+order is unchanged. The extra old results are beyond `keepRecentTokens` and
+would have been truncated at the next batch anyway.
 
 The last-resort passes run only after the regular truncation sweep has no
 eligible results left. If the sweep has nothing to do because every old result

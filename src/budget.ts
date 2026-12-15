@@ -726,9 +726,20 @@ const DEFAULT_PLACEHOLDER_TOKENS = 64
  * hit 0.4-84.7% cache and carried 70% of the window's uncached tokens, and one
  * session needed two batches 107 seconds apart. Ten percent (capped at 20k)
  * roughly halves the number of batches at the same ceiling.
+ *
+ * Ten percent was still not enough for bursty sessions. The 2026-12-15 Magento
+ * container window (202 requests in one session, 0.2.3) fired 11 batches; the
+ * batch requests averaged 30.4% cache, carried 1.33M of the session's 1.75M
+ * uncached prompt tokens (76%), and took a median 18s to first token against
+ * 1.8s for normal requests. Growth between requests was median 1.0k / p90
+ * 4.8k / max 18k tokens, so the 18.7k headroom was consumed every 7-14
+ * requests. Doubling the fill to 20% (capped at 40k) cuts the simulated batch
+ * count from 11 to about 6 and the batch uncached tokens by roughly a third;
+ * the extra old results are beyond keepRecentTokens and are truncated at a
+ * later batch anyway.
  */
-const TRUNCATE_HEADROOM_RATIO = 0.10
-const TRUNCATE_HEADROOM_MAX = 20_000
+const TRUNCATE_HEADROOM_RATIO = 0.20
+const TRUNCATE_HEADROOM_MAX = 40_000
 
 /** First file path from the call, shortened for a compact log/context label. */
 function pathLabel(part: ToolResultPart, input: FitContextInput): string | undefined {
