@@ -4,6 +4,46 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.6 - 2026-12-15
+
+- **The 0.2.5 window was quiet.** The next Magento container window
+  (`/tmp/context-clues.log`, 12 requests in one `deepseek-v4.1-flash` session
+  `ses_d86f32811ffenpwxgatOrDUpan`, 09:33:34Z-09:46:19Z, setup `0ffa9cf0`) was
+  clean on accounting: every invariant held, zero over-budget requests, zero
+  truncations, and zero warnings. The session stayed between 13,347 and 26,510
+  estimated tokens against a 200,000 soft ceiling. The previous 784 KB log had
+  been cleared in the container before the session; no rotated `.1` file
+  existed.
+- **Estimate was conservative at small size.** Joining the 10 completed requests
+  against the container session database gave a weighted estimate/actual prompt
+  ratio of **1.227** (range 1.165-1.325): the fixed system/tool estimate of
+  13,301 tokens is about 3,300 above the actual ~10k-token DeepSeek prompt,
+  while the message estimate tracks well. That is the known one-ratio tradeoff
+  (the prior 113-request session converged to 0.994 once messages dominated), so
+  no estimator change was made.
+- **Aborted reasoning was not counted.** At 09:36:45 the model started a
+  repetition loop (an 86,180-byte reasoning part, `finish: "error"` at
+  09:41:24, "Step interrupted"). The retry at 09:41:33 estimated 9,571 tokens
+  against 9,552 before the abort, so the failed reasoning never entered the
+  prompt estimate. The request at 09:41:33 was later reverted
+  (`session.revert.stage` at 09:44:56), which is why 12 log lines correspond to
+  10 completed assistant rows plus the error and the reverted retry.
+- **URL paths leaked into retrieval paths.** `buildQuery` extracted the URL
+  `http://host.docker.internal:11434/api/generate` as the filesystem path
+  `/host.docker.internal:11434/api/generate` in 11 of the 12 requests. The
+  `PATH_CANDIDATE` match started at the second slash of `http://`, and
+  `isPlausiblePath` only rejected candidates containing `scheme://`; any URL
+  with at least three path segments or a known file extension leaked the same
+  way (`https://example.com/a/b/c.json` became `/example.com/a/b/c.json`). A
+  bogus path uses one of the active-path slots and can trigger the exact-path
+  `retrievalMinScore` bypass once retrieval injects hits.
+- **Fix.** `extractPaths` strips URLs before matching, and a new
+  `isHostPortFragment` check rejects bare `host:port/...` fragments (such as
+  `host.docker.internal:11434/api/generate` written without a scheme) both as
+  paths and as query terms. Regression tests cover URL paths next to a real
+  file path and a bare host:port fragment; both fail on the old code.
+- **Validation.** 143 tests on Node 20 and 24, typecheck clean.
+
 ## 0.2.5 - 2026-12-15
 
 - **Encrypted reasoning metadata was counted as text.** The 2026-12-15 Magento

@@ -175,9 +175,17 @@ function basename(value: string): string {
   return parts[parts.length - 1] ?? value
 }
 
+/** A bare `host:port/...` URL fragment, not a filesystem path. */
+function isHostPortFragment(value: string): boolean {
+  const normalized = normalizePath(value)
+  const first = (normalized.replace(/^\/+/, "").split("/")[0] ?? "")
+  return /^[^/:]+:\d+$/.test(first)
+}
+
 function isPlausiblePath(value: string): boolean {
   const normalized = normalizePath(value)
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(normalized)) return false
+  if (isHostPortFragment(normalized)) return false
   if (normalized.includes("..")) return false
 
   const extension = /\.([a-z0-9]+)$/i.exec(normalized)?.[1]?.toLowerCase()
@@ -205,7 +213,10 @@ function normalizeExtractedPath(value: string): string {
 }
 
 function extractPaths(text: string): string[] {
-  const matches = text.match(PATH_CANDIDATE)
+  // Remove URLs first: matching PATH_CANDIDATE against the raw text starts at
+  // the second slash of `http://host/path` and extracts `/host/path` as if it
+  // were an absolute filesystem path.
+  const matches = text.replace(URL_PATTERN, " ").match(PATH_CANDIDATE)
   if (!matches) return []
 
   const paths = new Set<string>()
@@ -229,7 +240,7 @@ function stripTextPaths(text: string): string {
     const segments = match.split("/").filter(Boolean)
     const numeric = segments.length === 2
       && segments.some((segment) => /^[0-9.]+$/.test(segment))
-    return numeric ? " " : match
+    return numeric || isHostPortFragment(match) ? " " : match
   })
 }
 

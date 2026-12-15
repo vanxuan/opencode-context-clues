@@ -179,6 +179,30 @@ test("buildQuery strips directory noise from text paths", () => {
   }
 })
 
+test("buildQuery does not extract URL paths as filesystem paths", () => {
+  const query = buildQuery(
+    [userMessage("use `http://host.docker.internal:11434/api/generate` and https://example.com/a/b/c.json; edit /var/www/html/app.php")],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, ["/var/www/html/app.php"])
+  for (const noise of ["host", "docker", "internal", "11434", "api", "generate", "example", "com", "json"]) {
+    assert.equal(query.terms.has(noise), false, `unexpected term: ${noise}`)
+  }
+})
+
+test("buildQuery drops bare host:port fragments", () => {
+  const query = buildQuery(
+    [userMessage("call host.docker.internal:11434/api/generate directly")],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [])
+  for (const noise of ["host", "docker", "internal", "11434", "api", "generate"]) {
+    assert.equal(query.terms.has(noise), false, `unexpected term: ${noise}`)
+  }
+})
+
 test("buildQuery restores a leading slash on known roots and keeps prose pairs", () => {
   const query = buildQuery(
     [userMessage("read var/www/html/app/code/Magenest/CheckOrder/Model/Order.php and read/write support")],
