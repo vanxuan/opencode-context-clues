@@ -416,7 +416,7 @@ export default Plugin.define({
               undefined,
               excludePaths,
             )
-            retrievalShadow = shadowResult(query, index, hits)
+            retrievalShadow = shadowResult(query, index, hits, excludePaths)
           }
 
           if (result.truncated > 0 || result.deduplicated > 0 || result.recentCapped > 0 || result.reshrunk > 0) {
@@ -577,6 +577,7 @@ export default Plugin.define({
       safetyTokens: options.safetyTokens,
       keepRecentMessages: options.keepRecentMessages,
       keepRecentTokens: options.keepRecentTokens,
+      ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
       minToolResultTokens: options.minToolResultTokens,
       placeholderTokens: options.placeholderTokens,
       trimReasoning: options.trimReasoning,

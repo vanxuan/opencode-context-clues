@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer"
+import { homedir } from "node:os"
 import { getFilePaths } from "./protect.js"
 import type { RequestMessage, ToolCallInfo } from "./types.js"
 
@@ -64,7 +65,7 @@ const FILE_EXTENSIONS = [
  * paths; text is sanitized whether or not the candidate is plausible.
  */
 const PATH_CANDIDATE = new RegExp(
-  String.raw`[\\/]?(?:[\w.@:+-]+[\\/])+[\w.@:+-]+|[\w-]+\.(?:${FILE_EXTENSIONS.join("|")})\b`,
+  String.raw`(?:~[\\/]|[\\/]?)(?:[\w.@:+-]+[\\/])+[\w.@:+-]+|[\w-]+\.(?:${FILE_EXTENSIONS.join("|")})\b`,
   "g",
 )
 
@@ -146,6 +147,7 @@ export interface RetrievalShadow {
   readonly gated: boolean
   readonly terms: readonly string[]
   readonly paths: readonly string[]
+  readonly excludedPaths: readonly string[]
   readonly window: RetrievalQueryWindow
   readonly candidates: number
   readonly selected: readonly {
@@ -166,8 +168,17 @@ function partsOf(content: unknown): unknown[] {
   return Array.isArray(content) ? content : []
 }
 
+function homeDirectory(): string {
+  return homedir().replace(/\\/g, "/").replace(/\/+$/, "")
+}
+
 export function normalizePath(value: string): string {
-  return value.replace(/\\/g, "/").replace(/^\.\//, "")
+  let result = value.replace(/\\/g, "/")
+  if (result === "~" || result.startsWith("~/")) {
+    const home = homeDirectory()
+    if (home) result = `${home}${result.slice(1)}`
+  }
+  return result.replace(/^\.\//, "")
 }
 
 function basename(value: string): string {
@@ -653,12 +664,14 @@ export function shadowResult(
   query: RetrievalQuery,
   index: RetrievalIndex,
   hits: readonly RetrievalHit[],
+  excludePaths: readonly string[] = [],
 ): RetrievalShadow {
   return {
     mode: "shadow",
     gated: query.gated,
     terms: reportTerms(query, index),
-    paths: query.paths.slice(0, 4),
+    paths: query.paths,
+    excludedPaths: excludePaths.map(normalizePath),
     window: query.window,
     candidates: index.chunks.length,
     selected: hits.map((hit) => ({

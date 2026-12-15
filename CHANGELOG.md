@@ -4,6 +4,35 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.7 - 2026-12-15
+
+- **Home-relative paths lost their `~`.** In the 0.2.6 Magento container window
+  (`/tmp/context-clues.log`, 19 lines, three requests at 10:04:52, 10:06:20,
+  10:07:32 after the reload, session `ses_d86f32811ffenpwxgatOrDUpan`),
+  `retrieval.paths` logged `/.config/opencode/skills/describe-image` instead of
+  `/var/www/.config/...`: `PATH_CANDIDATE` did not include a leading `~`, so the
+  match started at the slash. That false root path could not exact-match
+  `/var/www/...` chunks and could not be excluded by
+  `retrievalExcludeCurrentPaths`. `extractPaths` now captures `~/` (and `~\`),
+  and `normalizePath` expands a leading `~` with `os.homedir()` so query paths,
+  tool-call paths, captured chunk paths, and exclusions all compare in the same
+  absolute form.
+- **Shadow diagnostics hid the active tool path.** `shadowResult` sliced
+  `paths` to four entries even though the query allows eight, so the newest
+  read/write path could fall off the debug line and make current-path exclusion
+  impossible to verify. The `retrieval` block now reports all active query
+  paths and adds `excludedPaths` (from `retrievalExcludeCurrentPaths`).
+- **Observability.** The `enabled` log line now includes `maxOutputTokens` when
+  configured.
+- **Window health.** All 15 budget checks held every accounting invariant; the
+  three 0.2.6 requests stayed under the 200,000 soft ceiling (13,623 / 20,710 /
+  29,020 message tokens), with zero truncations, zero ledger entries, and zero
+  warnings. The earlier URL/host:port leak stayed fixed. Reasoning residual grew
+  1,305 -> 6,607 -> 13,084 tokens (reasoning share 0.451 at 10:07:32); the
+  10:07:32 request then streamed a model-side repetition loop (215,822-char
+  reasoning part, aborted at 10:16:23), unrelated to context-clues transforms.
+- **Validation.** 146 tests on Node 20 and 24, typecheck clean.
+
 ## 0.2.6 - 2026-12-15
 
 - **The 0.2.5 window was quiet.** The next Magento container window

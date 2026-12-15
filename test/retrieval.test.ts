@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { homedir } from "node:os"
 import { test } from "node:test"
 import {
   buildQuery,
@@ -203,6 +204,38 @@ test("buildQuery drops bare host:port fragments", () => {
   }
 })
 
+test("buildQuery expands home-relative tilde paths", () => {
+  const home = homedir().replace(/\\/g, "/").replace(/\/+$/, "")
+  const query = buildQuery(
+    [userMessage("inspect ~/.config/opencode/skills/describe-image/scripts/describe_image.py and ~/notes/todo.md")],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [
+    `${home}/.config/opencode/skills/describe-image/scripts/describe_image.py`,
+    `${home}/notes/todo.md`,
+  ])
+  assert.equal(query.terms.has("describe"), true)
+  assert.equal(query.terms.has("image"), true)
+})
+
+test("search and currentToolPaths match home-relative paths after expansion", () => {
+  const home = homedir().replace(/\\/g, "/").replace(/\/+$/, "")
+  const file = `${home}/.config/opencode/skills/describe-image/scripts/describe_image.py`
+  const messages = [
+    userMessage("inspect ~/.config/opencode/skills/describe-image/scripts/describe_image.py"),
+    callMessage("call-1", "read", { path: "~/.config/opencode/skills/describe-image/scripts/describe_image.py" }),
+  ]
+  const calls = indexToolCalls(messages)
+  const query = buildQuery(messages, calls)
+  const index = createIndex([chunk("one", file, "totally different words", 0)])
+
+  assert.equal(query.paths.includes(file), true)
+  assert.deepEqual(currentToolPaths(messages, calls), [file])
+  assert.equal(search(index, query, 4, 30)[0]?.chunk.id, "one")
+  assert.deepEqual(search(index, query, 4, 30, undefined, [file]), [])
+})
+
 test("buildQuery restores a leading slash on known roots and keeps prose pairs", () => {
   const query = buildQuery(
     [userMessage("read var/www/html/app/code/Magenest/CheckOrder/Model/Order.php and read/write support")],
@@ -393,6 +426,20 @@ test("shadowResult reports matched terms before higher-weight absent terms", () 
 
   assert.equal(shadow.terms[0], "checkout")
   assert.ok(!shadow.terms.includes("absent0"))
+})
+
+test("shadowResult reports all active query paths", () => {
+  const paths = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"]
+  const query: RetrievalQuery = {
+    terms: new Map([["checkout", 1]]),
+    paths,
+    window: { scanned: 0, considered: 0, used: 0, toolOnly: 0, injected: 0 },
+    gated: false,
+  }
+  const shadow = shadowResult(query, createIndex([]), [], ["e.ts"])
+
+  assert.deepEqual(shadow.paths, paths)
+  assert.deepEqual(shadow.excludedPaths, ["e.ts"])
 })
 
 test("shadowResult reports selected chunks and totals", () => {
