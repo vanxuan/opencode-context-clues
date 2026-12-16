@@ -1,6 +1,6 @@
 {
   "name": "opencode-context-clues",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Per-call context budgeter for OpenCode 2: tightens old tool results, reasoning, and duplicate calls before every dispatch.",
   "type": "module",
   "license": "MIT",

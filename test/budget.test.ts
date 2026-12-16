@@ -81,6 +81,50 @@ test("counts screenshots and attachments as media, not as base64 text", () => {
   assert.ok(estimateTokens(pdf, 4) <= 32_000)
 })
 
+test("ignores host replay metadata, control flags, and undefined fields", () => {
+  const metadata = { openresponses: { itemId: "fc_e0037aa0a92e4f63ac4a7059faa15218" } }
+  const call = {
+    type: "tool-call",
+    id: "call_1",
+    name: "shell",
+    input: { command: "ls" },
+    providerExecuted: false,
+    providerMetadata: metadata,
+    namespace: undefined,
+    cache: undefined,
+  }
+  const plainCall = { type: "tool-call", id: "call_1", name: "shell", input: { command: "ls" } }
+  assert.equal(estimateTokens(call, 4), estimateTokens(plainCall, 4))
+
+  const result = {
+    type: "tool-result",
+    id: "call_1",
+    name: "shell",
+    result: { type: "text", value: "ok" },
+    providerExecuted: false,
+    providerMetadata: metadata,
+    namespace: undefined,
+    cache: undefined,
+  }
+  const plainResult = { type: "tool-result", id: "call_1", name: "shell", result: { type: "text", value: "ok" } }
+  assert.equal(estimateTokens(result, 4), estimateTokens(plainResult, 4))
+
+  const reasoning = {
+    type: "reasoning",
+    text: "plain reasoning",
+    providerMetadata: {
+      native: { itemId: "rs_9ddae4cba43840a9bba74dd9de94df95", reasoningEncryptedContent: null },
+    },
+  }
+  assert.equal(
+    estimateTokens(reasoning, 4),
+    estimateTokens({ type: "reasoning", text: "plain reasoning" }, 4),
+  )
+
+  // Explicit undefined fields are schema artifacts, not serialized prompt text.
+  assert.equal(estimateTokens({ kept: "abcd", dropped: undefined }, 4), estimateTokens({ kept: "abcd" }, 4))
+})
+
 test("does not count encrypted reasoning metadata as text", () => {
   const encrypted = {
     type: "reasoning",

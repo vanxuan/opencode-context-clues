@@ -4,6 +4,52 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.8 - 2026-12-16
+
+- **Provider replay metadata was counted as prompt text.** The 2026-12-15
+  09:33Z-2026-12-16 03:57Z Magento container window
+  (`/tmp/context-clues.log`, 561 JSONL lines, four sessions; setups moved
+  0.2.5 -> 0.2.6 -> 0.2.7) was dominated by
+  `ses_d88101f21ffepRAcFrD7W3ctfu` (509 budget records, `deepseek-v4.1-flash`,
+  498 -> 1,798 messages, `beforeTokens` 247,584 -> 1,290,426). OpenCode's
+  session-to-model conversion gives outgoing parts `providerMetadata.<key>`
+  replay values (`itemId`, `reasoningField`, `format`,
+  `reasoningEncryptedContent: null`, `reasoningDetails`), client control flags
+  (`providerExecuted: false`, `cache`), and optional keys kept as explicit
+  `undefined` (`namespace`, `cache`, `providerMetadata`). `estimateTokens`
+  counted all of those; the logged envelope exceeded the reconstructed parts
+  by exactly `6483 + 57 * newToolResults + 28 * newReasoningParts`, reaching
+  65,608 phantom tokens on the final completed request (299,177 estimated vs
+  237,616 actual provider prompt, ratio 1.259).
+- **Fix.** `estimateTokens` now ignores `undefined` properties, the boolean
+  `providerExecuted` flag, and `providerMetadata` subtrees
+  that contain no text-bearing value (extending opaque keys with `itemId`,
+  `reasoningField`, and `format`). Text-bearing metadata such as
+  `reasoningDetails[].text` / `.summary` is still counted. The final estimate
+  became 233,569 (ratio 0.983); after the first reasoning trim at 02:33Z the
+  estimate/prompt ratio was median 0.983, p10 0.975, p90 1.012. The first
+  >200k estimate moved from 03:18:03Z (actual prompt 165,761) to 03:36:46Z
+  (actual prompt 209,175), and over-200k budget lines fell from 195 to 91.
+- **Route-like prose path leaked into retrieval.** In the first two 0.2.7
+  requests (10:49:57Z, 10:50:02Z) `/account/return/12899` was extracted as an
+  active path beside real files. `isPlausiblePath` now rejects extensionless
+  absolute paths whose first segment is not a conventional filesystem root
+  (and recognizes common Unix/macOS roots such as `Users`, `private`,
+  `Volumes`, `Applications`, `Library`, `bin`, `sbin`, `lib`, `boot`, `snap`).
+- **Window health.** All accounting invariants held. The 0.2.7 tilde fix
+  verified live from 10:45Z (`/var/www/.config/opencode/...` paths and
+  `excludedPaths`); URL and `host:port` leaks stayed gone. The long session
+  saturated at 1,798 messages: 736 ledger rewrites (placeholders 41,390),
+  64,570 tool-call input tokens, 30,349 remaining old result tokens, reasoning
+  trimmed to 8,092, `truncated: 0`, `deduplicated: 0`, `inputsTrimmed: 28`,
+  `recentCapped: 1`, `reshrunk: 1`. Nine over-soft-ceiling episodes (six warn,
+  one recovery) were episodes of one sustained over-budget tail. The 2026-12-15
+  10:07:32 repetition remained model-side (under budget, zero transforms).
+- **Validation.** 148 tests on Node 24.23.0, typecheck clean; regression tests
+  cover host-shaped tool-call/tool-result/reasoning replay metadata, control
+  flags, explicit `undefined` keys, text-bearing metadata, and the route-like
+  prose path next to a real path and a known-root directory.
+
 ## 0.2.7 - 2026-12-15
 
 - **Home-relative paths lost their `~`.** In the 0.2.6 Magento container window

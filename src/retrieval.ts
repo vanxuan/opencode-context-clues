@@ -75,6 +75,8 @@ const URL_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"')]+/gi
 const KNOWN_ROOTS = new Set([
   "var", "tmp", "home", "usr", "etc", "opt", "mnt", "srv", "root",
   "proc", "dev", "sys", "run", "media", "workspace", "softs",
+  "users", "private", "volumes", "applications", "library",
+  "bin", "sbin", "lib", "boot", "snap",
 ])
 
 export interface RetrievalChunk {
@@ -206,9 +208,14 @@ function isPlausiblePath(value: string): boolean {
   if (segments.length < 3) return false
   if (!segments.some((segment) => /[a-z]/i.test(segment))) return false
 
-  // Reject port/ratio fragments like `11434/api/v1`; keep `/opt/a/b`.
   const first = segments[0] ?? ""
+  // Reject port/ratio fragments like `11434/api/v1`; keep `/opt/a/b`.
   if (!normalized.startsWith("/") && /^\d+$/.test(first)) return false
+
+  // An extensionless absolute path is only plausible when it starts at a
+  // conventional filesystem root. Route-like prose such as
+  // `/account/return/12899` (Magento window, 2026-12-15) is not a file path.
+  if (normalized.startsWith("/") && !KNOWN_ROOTS.has(first.toLowerCase())) return false
 
   return true
 }

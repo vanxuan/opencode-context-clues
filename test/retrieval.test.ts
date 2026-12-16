@@ -192,6 +192,18 @@ test("buildQuery does not extract URL paths as filesystem paths", () => {
   }
 })
 
+test("buildQuery drops route-like absolute paths in prose", () => {
+  const query = buildQuery(
+    [userMessage("open /account/return/12899 and inspect /var/www/html/app/code/Order.php")],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, ["/var/www/html/app/code/Order.php"])
+
+  const directory = buildQuery([userMessage("list /var/www/.config/opencode/skills/describe-image")], new Map())
+  assert.deepEqual(directory.paths, ["/var/www/.config/opencode/skills/describe-image"])
+})
+
 test("buildQuery drops bare host:port fragments", () => {
   const query = buildQuery(
     [userMessage("call host.docker.internal:11434/api/generate directly")],

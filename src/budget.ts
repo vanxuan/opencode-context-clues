@@ -180,6 +180,16 @@ function mediaCost(value: Record<string, unknown>): number | undefined {
  * truncation and 140 false over-budget requests. Text-bearing metadata
  * (`reasoningDetails[].text` / `.summary`) is still counted; only the opaque
  * fields are skipped. The 2026-12-14 media bound is the same idea.
+ *
+ * The 2026-12-15/16 Magento window added the same class of error through
+ * OpenCode's model-message conversion: outgoing parts carry provider replay
+ * metadata (`providerMetadata.openresponses.itemId` etc.), client control
+ * fields (`providerExecuted`, `cache`), and optional keys left as explicit
+ * `undefined` (`namespace`, `cache`, `providerMetadata`). Counting those
+ * added ~66k estimated tokens to a 299k request whose real prompt was 238k;
+ * the model id and item ids were not prompt text. Opaque metadata containers,
+ * undefined properties, and the boolean `providerExecuted` flag are now
+ * ignored so the estimate tracks real prompt text again.
  */
 const OPAQUE_METADATA_KEYS = new Set([
   "signature",
@@ -188,11 +198,38 @@ const OPAQUE_METADATA_KEYS = new Set([
   "thoughtSignature",
   "redactedData",
   "encrypted",
+  "itemId",
+  "reasoningField",
+  "format",
 ])
 
 function isOpaqueMetadataField(container: Record<string, unknown>, key: string): boolean {
   if (OPAQUE_METADATA_KEYS.has(key)) return true
   return key === "data" && container.type === "reasoning.encrypted"
+}
+
+/**
+ * True when a `providerMetadata` subtree contains any text-bearing value, so
+ * text-bearing fields such as `reasoningDetails[].text` are still counted
+ * while pure routing/replay metadata can be skipped whole.
+ */
+function metadataHasText(value: unknown, depth = 0): boolean {
+  if (typeof value === "string") return value.length > 0
+  if (value === null || value === undefined) return false
+  if (typeof value !== "object") return false
+  if (depth > 20) return true
+  if (Array.isArray(value)) {
+    return value.some((item) => metadataHasText(item, depth + 1))
+  }
+
+  const record = value as Record<string, unknown>
+  const encrypted = record.type === "reasoning.encrypted"
+  for (const [key, item] of Object.entries(record)) {
+    if (encrypted && (key === "type" || key === "data" || key === "format")) continue
+    if (isOpaqueMetadataField(record, key)) continue
+    if (metadataHasText(item, depth + 1)) return true
+  }
+  return false
 }
 
 /**
@@ -227,6 +264,11 @@ export function estimateTokens(value: unknown, charsPerToken = 4): number {
     const reasoning = isReasoningPart(record)
     let total = 2
     for (const [key, item] of Object.entries(record)) {
+      // The host's message schema keeps optional keys with `undefined` values
+      // on outgoing parts; adapters drop them before serialization.
+      if (item === undefined) continue
+      if (key === "providerExecuted" && typeof item === "boolean") continue
+      if (key === "providerMetadata" && !metadataHasText(item)) continue
       const keyCost = Math.ceil(key.length / ratio)
       if (typeof item === "string" && item.length > 0) {
         if (inMetadata && isOpaqueMetadataField(record, key)) {
