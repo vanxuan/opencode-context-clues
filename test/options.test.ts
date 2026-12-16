@@ -21,6 +21,8 @@ test("parseOptions keeps valid values", () => {
     keepRecentTokens: 45_000,
     minToolResultTokens: 100,
     placeholderTokens: 80,
+    truncateHeadroomRatio: 0.5,
+    truncateHeadroomTokens: 100_000,
     trimReasoning: "last-resort",
     maxRecentToolResultTokens: 50_000,
     maxToolInputTokens: 2_000,
@@ -54,6 +56,8 @@ test("parseOptions keeps valid values", () => {
     keepRecentTokens: 45_000,
     minToolResultTokens: 100,
     placeholderTokens: 80,
+    truncateHeadroomRatio: 0.5,
+    truncateHeadroomTokens: 100_000,
     trimReasoning: "last-resort",
     maxRecentToolResultTokens: 50_000,
     maxToolInputTokens: 2_000,
@@ -89,6 +93,8 @@ test("parseOptions falls back field by field on invalid values", () => {
     keepRecentTokens: -1,
     minToolResultTokens: 0,
     placeholderTokens: 0,
+    truncateHeadroomRatio: 2,
+    truncateHeadroomTokens: -1,
     trimReasoning: "always",
     maxRecentToolResultTokens: -1,
     maxToolInputTokens: -1,
@@ -121,6 +127,8 @@ test("parseOptions falls back field by field on invalid values", () => {
   assert.equal(parsed.keepRecentTokens, DEFAULT_OPTIONS.keepRecentTokens)
   assert.equal(parsed.minToolResultTokens, DEFAULT_OPTIONS.minToolResultTokens)
   assert.equal(parsed.placeholderTokens, DEFAULT_OPTIONS.placeholderTokens)
+  assert.equal(parsed.truncateHeadroomRatio, DEFAULT_OPTIONS.truncateHeadroomRatio)
+  assert.equal(parsed.truncateHeadroomTokens, DEFAULT_OPTIONS.truncateHeadroomTokens)
   assert.equal(parsed.trimReasoning, DEFAULT_OPTIONS.trimReasoning)
   assert.equal(parsed.maxRecentToolResultTokens, DEFAULT_OPTIONS.maxRecentToolResultTokens)
   assert.equal(parsed.maxToolInputTokens, DEFAULT_OPTIONS.maxToolInputTokens)
@@ -171,6 +179,12 @@ test("parseOptions accepts every mode and bounds numeric fields", () => {
   assert.equal(parseOptions({ placeholderTokens: 16 }).placeholderTokens, 16)
   assert.equal(parseOptions({ placeholderTokens: 4_000 }).placeholderTokens, 4_000)
   assert.equal(parseOptions({ placeholderTokens: 4_001 }).placeholderTokens, DEFAULT_OPTIONS.placeholderTokens)
+  assert.equal(parseOptions({ truncateHeadroomRatio: 0 }).truncateHeadroomRatio, 0)
+  assert.equal(parseOptions({ truncateHeadroomRatio: 1 }).truncateHeadroomRatio, 1)
+  assert.equal(parseOptions({ truncateHeadroomRatio: 1.01 }).truncateHeadroomRatio, DEFAULT_OPTIONS.truncateHeadroomRatio)
+  assert.equal(parseOptions({ truncateHeadroomTokens: 0 }).truncateHeadroomTokens, 0)
+  assert.equal(parseOptions({ truncateHeadroomTokens: 2_000_000 }).truncateHeadroomTokens, 2_000_000)
+  assert.equal(parseOptions({ truncateHeadroomTokens: 2_000_001 }).truncateHeadroomTokens, DEFAULT_OPTIONS.truncateHeadroomTokens)
   assert.equal(parseOptions({ maxRecentToolResultTokens: 0 }).maxRecentToolResultTokens, 0)
   assert.equal(parseOptions({ maxRecentToolResultTokens: 2_000_000 }).maxRecentToolResultTokens, 2_000_000)
   assert.equal(parseOptions({ logMaxBytes: 0 }).logMaxBytes, 0)

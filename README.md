@@ -52,11 +52,14 @@ For every model dispatch it:
    truncates a batch of old tool-result values until the request fits with a
    small headroom.
 6. In `last-resort` mode, also replaces old reasoning and finally caps an
-   oversized protected-tail result; both passes run only after tool-result
-   truncation failed. A still-over request first compacts old committed caps
-   whose excerpt is much larger than `placeholderTokens`. With
-   `maxToolInputTokens` set, it can also cap long strings inside old tool-call
-   inputs whose result is already a committed stub.
+   oversized protected-tail result. Reasoning is trimmed after tool-result
+   truncation when old results can fit the request, or before it when even
+   rewriting every eligible old result would still leave the request over
+   budget; in that case old results stay intact if the trim alone fits. A
+   still-over request first compacts old committed caps whose excerpt is much
+   larger than `placeholderTokens`. With `maxToolInputTokens` set, it can also
+   cap long strings inside old tool-call inputs whose result is already a
+   committed stub.
 7. Optionally caps `event.options.maxTokens`.
 
 It preserves message envelopes and every tool-result `id`/`name`, so tool
@@ -116,7 +119,9 @@ to 03:36 (actual prompt 209,175).
 | `keepRecentTokens` | `0` | Token cap for the protected tail; `0` disables it. The newest message always stays. |
 | `minToolResultTokens` | `200` | Tool results at or below this estimate are left alone. |
 | `placeholderTokens` | `64` | Target size of a truncation stub. The stub keeps the tool name, original size, first path, call id, and a short head excerpt. |
-| `trimReasoning` | `"off"` | `off` or `last-resort`. The latter replaces every eligible old plain reasoning part in one pass, only after tool-result truncation is exhausted and the request is still over budget. One pass keeps the trim frontier at the tail and the cached prefix stable. Signed, encrypted, and redacted reasoning is never touched; provider metadata that only names the reasoning field is preserved. |
+| `truncateHeadroomRatio` | `0.20` | Share of the available message budget freed as headroom by one truncation batch. Larger values rewrite more old results at once, trading earlier loss of old results for fewer batch cache misses in fast-growing sessions. |
+| `truncateHeadroomTokens` | `40000` | Cap on that batch headroom, in estimated tokens. |
+| `trimReasoning` | `"off"` | `off` or `last-resort`. The latter replaces every eligible old plain reasoning part in one pass, after tool-result truncation when old results can fit the request, or before it when even rewriting every eligible old result cannot fit it. One pass keeps the trim frontier at the tail and the cached prefix stable. Signed, encrypted, and redacted reasoning is never touched; provider metadata that only names the reasoning field is preserved. |
 | `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; `0` disables the pass. |
 | `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. `0` disables the pass. |
 | `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, deduplication, and tool-input capping). |
@@ -203,10 +208,24 @@ order is unchanged. The extra old results are beyond `keepRecentTokens` and
 would have been truncated at the next batch anyway. The first 0.2.4 window (a
 113-request deepseek session) fired 4 batches truncating 92 results, carrying
 60% of its 884k uncached tokens and 13% of its first-token time, and the
-estimate tracked actual prompt tokens at 0.994.
+estimate tracked actual prompt tokens at 0.994. The 2026-12-16 post-compaction
+window (117 requests; 200k soft ceiling, 186,340 available message tokens)
+fired 6 truncation batches (including the last-resort reasoning trim) whose
+requests carried 599,307 of 1,236,833 uncached input tokens (48.5%). In a
+prefix-cache simulation of that window, raising the headroom to 50% (100,000
+cap) reduced predicted uncached tokens from 773,537 to 652,449 (-15.7%) with
+the same 133 old results eventually truncated; both values are configurable via
+`truncateHeadroomRatio` and `truncateHeadroomTokens`.
 
 The last-resort passes run only after the regular truncation sweep has no
-eligible results left. If the sweep has nothing to do because every old result
+eligible results left, except that when the sweep cannot possibly fit the
+request (`availableTokens` is below the total remaining old-result savings),
+`trimReasoning: "last-resort"` runs first so its savings can make the result
+rewrites unnecessary. A 2026-12-16 Magento window showed the failure mode after
+the reasoning pass became active: six consecutive requests kept logging
+`tightened old tool results` with `truncated` 1-2 while the trimmed request was
+only ~106-115k total, because raw reasoning made the pre-trim estimate exceed
+the ceiling on every call. If the sweep has nothing to do because every old result
 is already committed, the plugin first compacts old committed stubs that are
 still much larger than `placeholderTokens` (typically a protected-tail cap that
 aged out of the tail); the ledger text is updated in place. `trimReasoning:

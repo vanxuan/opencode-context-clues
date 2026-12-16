@@ -4,6 +4,50 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.9 - 2026-12-16
+
+- **Last-resort reasoning and tool-result truncation fought after the trim
+  became active.** The extended 2026-12-15/16 Magento container window
+  (`/tmp/context-clues.log`, 706 JSONL lines, 1.69 MB, 09:33:34Z-07:04:02Z)
+  added the 0.2.8 setup `799b0cc4` (enabled 04:59:48Z) and a compacted
+  session (`ses_d88101f21ffepRAcFrD7W3ctfu`): 117 post-compaction requests
+  (05:07:23Z-07:04:02Z) averaged 152,521 actual prompt tokens with a 93.1%
+  cache hit (1,236,833 uncached of 17,844,961). Old reasoning grew to 97,564
+  tokens (52.5% of the 185,930-token payload) before the 07:03:07Z reasoning
+  trim dropped it to 3,385. On the next nine requests (07:03:16Z-07:04:02Z)
+  the trimmed request was only 106-115k estimated (well below the 200k soft
+  ceiling), but `fitContext` ran the old-result sweep first against the raw
+  pre-trim estimate, so every call reported `tightened old tool results` and
+  truncated 1-3 newly aged-out results (`truncated` 121 -> 133 in 0.2.9
+  simulation) to fix a budget that the reasoning trim had already fixed.
+- **Fix.** When the request is over budget and even rewriting every eligible
+  old tool result could not bring it under `availableTokens`,
+  `trimReasoning: "last-resort"` now runs before the old-result sweep; if the
+  trim alone fits, those results stay intact. When old results can cover the
+  deficit, the existing truncation-first order is unchanged, so `last-resort`
+  still prefers keeping reasoning over old tool output whenever truncation can
+  succeed.
+- **Truncation headroom is configurable.** `truncateHeadroomRatio` (default
+  0.20) and `truncateHeadroomTokens` (default 40,000) expose the batch target.
+  In the 117-request post-compaction window, 6 truncation batches (including
+  the 07:03:07Z reasoning trim) carried 599,307 of 1,236,833 uncached input
+  tokens (48.5%); the first batch at 06:41:24Z rewrote 38 results starting at
+  message index 3 for 134,542 uncached tokens (cache hit 17.7%). A
+  prefix-cache simulation of the window raised the headroom to 50% / 100,000
+  and reduced predicted uncached tokens from 773,537 to 652,449 (-15.7%) while
+  still truncating the same 133 results by the end of the window. Defaults
+  are unchanged for compatibility; faster-growth sessions can tune the pair.
+- **0.2.8 checks held.** Post-compaction estimates tracked actual prompt tokens
+  at ratio 1.09 early (fixed-cost overestimate) and 0.979-0.994 once payload
+  grew, with no phantom replay-metadata spike; retrieval logged zero
+  route-like path noise and populated `excludedPaths`. Provider-side cache
+  misses with zero transforms (06:38:59Z 150,059 uncached; 06:44:50Z 147,861)
+  and the 35-minute idle expiry (05:47:31Z 83,271) are outside plugin control.
+  All accounting invariants held; no context-clues error lines were logged.
+- **Validation.** 150 tests on Node 24.23.0, typecheck clean; regression tests
+  cover configurable headroom ratio/cap, validation bounds, and reasoning-first
+  trimming when old results cannot cover the deficit.
+
 ## 0.2.8 - 2026-12-16
 
 - **Provider replay metadata was counted as prompt text.** The 2026-12-15

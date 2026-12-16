@@ -7,9 +7,9 @@ export type ContextMode = "enforce" | "observe"
 export type RetrievalMode = "off" | "shadow"
 
 /**
- * When old reasoning may be replaced with a short marker. `last-resort` only
- * runs after every eligible old tool result has been rewritten and the request
- * is still over budget.
+ * When old reasoning may be replaced with a short marker. `last-resort` runs
+ * after eligible old tool results when those can fit the request, and runs
+ * before them when even rewriting every eligible old result could not fit it.
  */
 export type ReasoningTrimMode = "off" | "last-resort"
 
@@ -44,13 +44,24 @@ export interface Options {
   /** Target size of a truncation placeholder, in estimated tokens. */
   readonly placeholderTokens: number
   /**
+   * Share of the available budget left as headroom after a truncation batch.
+   * Default 0.2 (capped by `truncateHeadroomTokens`). Larger values rewrite
+   * more old results in one batch, trading earlier context loss for fewer
+   * batch cache misses in fast-growing sessions.
+   */
+  readonly truncateHeadroomRatio: number
+  /** Cap on truncation batch headroom, in estimated tokens. Default 40,000. */
+  readonly truncateHeadroomTokens: number
+  /**
    * Trim old reasoning when tool-result truncation cannot fit the request.
    * `off` leaves reasoning untouched. `last-resort` replaces every eligible
    * old plain reasoning part in one pass, so the trim frontier only moves
-   * forward and the provider's cached prefix stays stable. Encrypted, signed,
-   * and redacted reasoning is never trimmed, and the protected tail always
-   * stays intact. Metadata that only names the provider's reasoning field does
-   * not block a trim.
+   * forward and the provider's cached prefix stays stable. When eligible old
+   * tool results cannot fit the request even if all were rewritten, the
+   * reasoning pass runs first and those results stay intact if it is enough.
+   * Encrypted, signed, and redacted reasoning is never trimmed, and the
+   * protected tail always stays intact. Metadata that only names the
+   * provider's reasoning field does not block a trim.
    */
   readonly trimReasoning: ReasoningTrimMode
   /**

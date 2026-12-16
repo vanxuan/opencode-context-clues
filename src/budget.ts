@@ -21,9 +21,15 @@ export interface FitContextInput {
   readonly minToolResultTokens: number
   /** Target size of a truncation placeholder, in estimated tokens. */
   readonly placeholderTokens?: number
+  /** Share of `availableTokens` left as headroom after a truncation batch. */
+  readonly truncateHeadroomRatio?: number
+  /** Upper bound on the truncation headroom, in estimated tokens. */
+  readonly truncateHeadroomTokens?: number
   /**
-   * Replace old reasoning with a marker when no eligible old tool result
-   * remains. `off` (the default) leaves reasoning untouched.
+   * Replace old reasoning with a marker when eligible old tool results cannot
+   * fit the request. `off` (the default) leaves reasoning untouched. If even
+   * rewriting every eligible old result would not fit the request,
+   * `last-resort` trims reasoning first and skips those result rewrites.
    */
   readonly trimReasoning?: ReasoningTrimMode
   /**
@@ -1405,6 +1411,36 @@ function capInputStrings(
 }
 
 /**
+ * Maximum estimated tokens the old-result truncation sweep could still recover.
+ * Used to tell whether the last-resort reasoning pass is unavoidable: when even
+ * rewriting every eligible result leaves the request over budget, running the
+ * reasoning pass first avoids truncating results that would fit unchanged.
+ */
+function remainingOldResultSavings(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  input: FitContextInput,
+): number {
+  let saved = 0
+  for (let index = 0; index < protectedFrom; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+    for (const part of partsOf(message.content)) {
+      if (!isToolResultPart(part)) continue
+      if (input.ledger?.has(part.id)) continue
+      if (isProtected(part, input)) continue
+      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      if (oldTokens <= input.minToolResultTokens) continue
+      const text = placeholderFor(part, oldTokens, input)
+      const newTokens = estimateTokens(replacementResult(part.result, text), input.charsPerToken)
+      if (newTokens >= oldTokens) continue
+      saved += oldTokens - newTokens
+    }
+  }
+  return saved
+}
+
+/**
  * Tighten the outgoing message list in place: restore committed rewrites,
  * collapse identical calls, then truncate old tool results, until the estimate
  * fits `availableTokens`. Messages are mutated because the host may pass class
@@ -1420,9 +1456,11 @@ export function fitContext(input: FitContextInput): FitContextResult {
     input.keepRecentTokens ?? 0,
     input.charsPerToken,
   )
+  const headroomRatio = Math.max(0, input.truncateHeadroomRatio ?? TRUNCATE_HEADROOM_RATIO)
+  const headroomMax = Math.max(0, input.truncateHeadroomTokens ?? TRUNCATE_HEADROOM_MAX)
   const headroom = Math.min(
-    TRUNCATE_HEADROOM_MAX,
-    Math.max(0, Math.floor(input.availableTokens * TRUNCATE_HEADROOM_RATIO)),
+    Math.floor(headroomMax),
+    Math.max(0, Math.floor(input.availableTokens * headroomRatio)),
   )
   const truncateTo = Math.max(0, input.availableTokens - headroom)
   let currentTokens = beforeTokens
@@ -1448,6 +1486,22 @@ export function fitContext(input: FitContextInput): FitContextResult {
         const collapsed = collapseDuplicates(messages, input)
         deduplicated = collapsed.count
         currentTokens -= collapsed.saved
+      }
+
+      let reasoningWasTrimmed = false
+      if (
+        currentTokens > input.availableTokens
+        && input.trimReasoning === "last-resort"
+        && currentTokens - remainingOldResultSavings(messages, protectedFrom, input) > input.availableTokens
+      ) {
+        const trimmed = trimOldReasoning(messages, protectedFrom, input)
+        reasoningTrimmed = trimmed.count
+        reasoningEligible = trimmed.eligible
+        reasoningNoGain = trimmed.noGain
+        reasoningSkipped = trimmed.skipped
+        reasoningSkipReasons = trimmed.skipReasons
+        currentTokens -= trimmed.saved
+        reasoningWasTrimmed = true
       }
 
       if (currentTokens > input.availableTokens) {
@@ -1483,7 +1537,7 @@ export function fitContext(input: FitContextInput): FitContextResult {
           currentTokens -= shrunk.saved
         }
 
-        if (currentTokens > input.availableTokens && input.trimReasoning === "last-resort") {
+        if (!reasoningWasTrimmed && currentTokens > input.availableTokens && input.trimReasoning === "last-resort") {
           const trimmed = trimOldReasoning(messages, protectedFrom, input)
           reasoningTrimmed = trimmed.count
           reasoningEligible = trimmed.eligible

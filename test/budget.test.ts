@@ -337,6 +337,43 @@ test("fills about a fifth of the available budget in one batch", () => {
   assert.equal(messages.at(-1), recent)
 })
 
+test("allows tuning the truncation batch headroom", () => {
+  const old = Array.from({ length: 120 }, (_, index) =>
+    toolMessage(`old-${index}`, "shell", "x".repeat(4_000)))
+  const recent = textMessage("current task")
+  const messages = [...old, recent]
+  const available = 80_000
+  const wider = fitContext({
+    messages,
+    availableTokens: available,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    truncateHeadroomRatio: 0.5,
+    truncateHeadroomTokens: 100_000,
+  })
+
+  assert.equal(wider.headroomTokens, 40_000)
+  assert.equal(wider.overBudget, false)
+  assert.ok(wider.afterTokens <= 40_000, `after ${wider.afterTokens}`)
+
+  const capped = fitContext({
+    messages: [...Array.from({ length: 120 }, (_, index) =>
+      toolMessage(`cap-${index}`, "shell", "x".repeat(4_000))), textMessage("current task")],
+    availableTokens: available,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    truncateHeadroomRatio: 1,
+    truncateHeadroomTokens: 10_000,
+  })
+  assert.equal(capped.headroomTokens, 10_000)
+  assert.equal(capped.overBudget, false)
+  assert.ok(capped.afterTokens <= 70_000, `after ${capped.afterTokens}`)
+})
+
 test("preserves a content result envelope while replacing its value", () => {
   const message = toolMessage("content-1", "read", big(), "content")
   const result = fitContext({
@@ -1169,6 +1206,32 @@ test("leaves reasoning alone when tool results can fit", () => {
   assert.equal(result.truncated, 1)
   assert.equal(result.reasoningTrimmed, 0)
   assert.equal((reasoning.content as { text: string }[])[0]!.text, "r".repeat(40_000))
+})
+
+test("trims reasoning first when old results cannot fit the request", () => {
+  // Reasoning is ~10k; the one old result is ~2k. The deficit is ~6k, so even
+  // rewriting every eligible old result leaves the request over budget.
+  const reasoning = reasoningMessage("r".repeat(40_000))
+  const old = toolMessage("old", "shell", "x".repeat(8_000))
+  const messages = [reasoning, old, textMessage("now")]
+  const before = estimateMessages(messages, 4)
+  const result = fitContext({
+    messages,
+    availableTokens: before - 6_000,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    trimReasoning: "last-resort",
+  })
+
+  // The reasoning pass is unavoidable, so it runs before the old-result sweep;
+  // the result stays intact because the trimmed request already fits.
+  assert.equal(result.reasoningTrimmed, 1)
+  assert.equal(result.truncated, 0)
+  assert.equal(result.overBudget, false)
+  assert.match(String((reasoning.content as { text: string }[])[0]!.text), /reasoning omitted/)
+  assert.equal(partOf(old).result.value, "x".repeat(8_000))
 })
 
 test("never trims signed, redacted, or protected-tail reasoning", () => {

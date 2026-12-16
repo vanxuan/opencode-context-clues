@@ -28,6 +28,8 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   keepRecentTokens: 0,
   minToolResultTokens: 200,
   placeholderTokens: 64,
+  truncateHeadroomRatio: 0.20,
+  truncateHeadroomTokens: 40_000,
   trimReasoning: "off",
   maxRecentToolResultTokens: 0,
   maxToolInputTokens: 0,
@@ -144,6 +146,18 @@ export function parseOptions(raw: unknown): Options {
     keepRecentTokens: integer(input.keepRecentTokens, DEFAULT_OPTIONS.keepRecentTokens, 0, 2_000_000),
     minToolResultTokens: integer(input.minToolResultTokens, DEFAULT_OPTIONS.minToolResultTokens, 1, 100_000),
     placeholderTokens: integer(input.placeholderTokens, DEFAULT_OPTIONS.placeholderTokens, 16, 4_000),
+    truncateHeadroomRatio: decimal(
+      input.truncateHeadroomRatio,
+      DEFAULT_OPTIONS.truncateHeadroomRatio,
+      0,
+      1,
+    ),
+    truncateHeadroomTokens: integer(
+      input.truncateHeadroomTokens,
+      DEFAULT_OPTIONS.truncateHeadroomTokens,
+      0,
+      2_000_000,
+    ),
     trimReasoning: enumeration(input.trimReasoning, REASONING_TRIM_MODES, DEFAULT_OPTIONS.trimReasoning),
     maxRecentToolResultTokens: integer(
       input.maxRecentToolResultTokens,
