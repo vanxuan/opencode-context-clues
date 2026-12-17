@@ -113,6 +113,23 @@ function stripHostnames(text: string): string {
   )
 }
 
+/**
+ * Credential values in task prompts (passwords, tokens, admin/customer
+ * credentials) must never become query terms or appear in the debug log.
+ * Redact the value following a credential label on the same line:
+ * `db password: \`...\``, `admin credentials (if needed): \`...\``.
+ */
+const CREDENTIAL_LABEL = /\b(?:pass(?:word|wd)?|secret|token|credentials?|api[ _-]?key|access[ _-]?key|private[ _-]?key)\b/i
+const CREDENTIAL_ASSIGNMENT = /(\b(?:pass(?:word|wd)?|secret|token|credentials?|api[ _-]?key|access[ _-]?key|private[ _-]?key)\b(?:\s*\([^)\n]{0,30}\))?\s*[:=]\s*)(?:`[^`\n]*`|"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi
+/** Vietnamese customer-login phone numbers echoed in prose (`customer `086...``). */
+const PHONE_CREDENTIAL = /(?<![\w+])(?:0\d{9}|\+84\d{9})\b/g
+
+function redactCredentials(text: string): string {
+  let result = text
+  if (CREDENTIAL_LABEL.test(result)) result = result.replace(CREDENTIAL_ASSIGNMENT, "$1")
+  return result.replace(PHONE_CREDENTIAL, " ")
+}
+
 /** First segments that are roots, so a path written without `/` still matches. */
 const KNOWN_ROOTS = new Set([
   "var", "tmp", "home", "usr", "etc", "opt", "mnt", "srv", "root",
@@ -120,6 +137,9 @@ const KNOWN_ROOTS = new Set([
   "users", "private", "volumes", "applications", "library",
   "bin", "sbin", "lib", "boot", "snap",
 ])
+
+/** Relative refs that are git remote/branch names, not working-tree paths. */
+const GIT_REMOTE_PREFIXES = new Set(["origin", "upstream", "refs", "remotes"])
 
 export interface RetrievalChunk {
   readonly id: string
@@ -242,6 +262,9 @@ function isPlausiblePath(value: string): boolean {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(normalized)) return false
   if (isHostPortFragment(normalized)) return false
   if (normalized.includes("..")) return false
+  // PHP/C++/Rust scope references such as
+  // `Magento/Sales/Model/Order::_canReorder` are prose, not files.
+  if (normalized.includes("::")) return false
 
   const extension = /\.([a-z0-9]+)$/i.exec(normalized)?.[1]?.toLowerCase()
   if (extension && (FILE_EXTENSIONS as readonly string[]).includes(extension)) return true
@@ -253,6 +276,9 @@ function isPlausiblePath(value: string): boolean {
   const first = segments[0] ?? ""
   // Reject port/ratio fragments like `11434/api/v1`; keep `/opt/a/b`.
   if (!normalized.startsWith("/") && /^\d+$/.test(first)) return false
+  // Git remote/branch refs like `origin/bug/SWA-634-...` or
+  // `origin/release/dryrun` are not working-tree paths.
+  if (!normalized.startsWith("/") && GIT_REMOTE_PREFIXES.has(first.toLowerCase())) return false
 
   // An extensionless absolute path is only plausible when it starts at a
   // conventional filesystem root. Route-like prose such as
@@ -452,8 +478,34 @@ function isOpaqueTerm(term: string): boolean {
   return /\d/.test(term)
 }
 
+/**
+ * Query-side tokenization. Opaque alphanumeric runs are not camelCase-split:
+ * a random value such as `y6fvktMhb5EADYU1oy0B` split at `t|Mhb` into
+ * `y6fvkt` plus an opaque rest, and the 6-char fragment slipped past
+ * `isOpaqueTerm` into the query and its debug log (2026-12-17 Magento window,
+ * 60 requests). Inside an opaque run only purely alphabetic word fragments
+ * survive, so `orderItem2` still contributes `order` while no mixed fragment
+ * leaks. The document index keeps using plain `tokenize`.
+ */
+function queryTokens(text: string): string[] {
+  const tokens: string[] = []
+  const redacted = redactCredentials(text).normalize("NFKC")
+  for (const run of redacted.split(/[^A-Za-z0-9]+/)) {
+    if (!run) continue
+    if (!isOpaqueTerm(run)) {
+      tokens.push(...tokenize(run))
+      continue
+    }
+    for (const token of tokenize(run)) {
+      if (isOpaqueTerm(token) || /\d/.test(token)) continue
+      tokens.push(token)
+    }
+  }
+  return tokens
+}
+
 function substantiveTerms(text: string): string[] {
-  return tokenize(text).filter((term) => !CONTINUATION.has(term) && !isOpaqueTerm(term))
+  return queryTokens(text).filter((term) => !CONTINUATION.has(term) && !isOpaqueTerm(term))
 }
 
 function isSubstantiveUserMessage(message: RequestMessage): boolean {
@@ -486,7 +538,7 @@ export function buildQuery(
 
   const addText = (text: string, weight: number): void => {
     const seen = new Set<string>()
-    for (const term of tokenize(text.slice(0, QUERY_TEXT_LIMIT))) {
+    for (const term of queryTokens(redactCredentials(text).slice(0, QUERY_TEXT_LIMIT))) {
       if (CONTINUATION.has(term) || seen.has(term) || isOpaqueTerm(term)) continue
       seen.add(term)
       terms.set(term, Math.min(MAX_TERM_WEIGHT, (terms.get(term) ?? 0) + weight))
@@ -531,8 +583,9 @@ export function buildQuery(
       if (!isRecord(part)) continue
 
       if (part.type === "text" && typeof part.text === "string") {
-        for (const path of extractPaths(part.text)) paths.add(path)
-        addText(stripTextPaths(part.text), user ? 3 : 1)
+        const text = redactCredentials(part.text)
+        for (const path of extractPaths(text)) paths.add(path)
+        addText(stripTextPaths(text), user ? 3 : 1)
         continue
       }
 

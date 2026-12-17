@@ -410,6 +410,49 @@ test("buildQuery drops opaque identifiers and credential-like tokens", () => {
   assert.equal(query.terms.has("checkout"), true)
 })
 
+test("buildQuery redacts credential lines and never leaks mixed-case fragments", () => {
+  const message = [
+    "# Jira ticket `SWA-603` implementation",
+    "- customer credentials (if needed): `0862603826/Abc12345!`",
+    "- admin credentials (if needed): `xuandv/Abc12345!`",
+    "- db host: `tk-dryrun2-cluster-cluster.cluster-cgeqvseveyas.ap-southeast-1.rds.amazonaws.com`",
+    "- db password: `y6fvktMhb5EADYU1oy0B`",
+    "- db name: `acfc`",
+    "Tested on Swarovski dryrun (customer `0862603826`, order 7000000743).",
+  ].join("\n")
+  const query = buildQuery([userMessage(message)], new Map())
+
+  for (const leaked of ["0862603826", "xuandv", "abc12345", "y6fvkt", "mhb5eadyu1oy0b", "amazonaws"]) {
+    assert.equal(query.terms.has(leaked), false, `unexpected leaked term ${leaked}`)
+  }
+  assert.equal(query.terms.has("acfc"), true)
+  assert.equal(query.terms.has("7000000743"), true)
+  assert.equal(query.terms.has("credentials"), true)
+  assert.deepEqual(query.paths, [])
+})
+
+test("buildQuery drops an opaque mixed-case run whole instead of leaking a fragment", () => {
+  const secret = "y6fvktMhb5EADYU1oy0B"
+  const query = buildQuery([userMessage(`rotate ${secret} and check orderItem2`)], new Map())
+
+  assert.equal(query.terms.has("y6fvkt"), false)
+  assert.equal(query.terms.has("mhb5eadyu1oy0b"), false)
+  assert.equal(query.terms.has("rotate"), true)
+  // Pure alphabetic camelCase words inside an opaque run still contribute.
+  assert.equal(query.terms.has("order"), true)
+  assert.equal(query.terms.has("item2"), false)
+})
+
+test("buildQuery rejects class-method references and git refs as paths", () => {
+  const query = buildQuery([
+    userMessage("explain Magento/Sales/Model/Order::_canReorder and origin/bug/SWA-634-payment-result-reload please"),
+  ], new Map())
+
+  assert.deepEqual(query.paths, [])
+  assert.equal(query.terms.has("reorder"), true)
+  assert.equal(query.terms.has("payment"), true)
+})
+
 test("buildQuery counts each term once per message and caps its weight", () => {
   const messages = [
     userMessage("checkout discount"),

@@ -4,6 +4,53 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.11 - 2026-12-17
+
+- **Credential fragments leaked into retrieval query terms and the debug log.**
+  In the 0.2.10 Magento container window (498 requests after the 06:30:34Z
+  reload, six sessions; full log 1,595 lines / 4.03 MB), the task prompt's
+  credential block leaked into `retrieval.terms`:
+  `y6fvktMhb5EADYU1oy0B` (db password) split at `t|Mhb` and the 6-char
+  fragment `y6fvkt` slipped past the opaque-term filter for 60 requests;
+  admin username `xuandv` (`xuandv/Abc12345!`) also appeared for 60 requests;
+  customer login `0862603826` appeared on 2 requests and in an assistant
+  summary echo. Query tokenization now redacts credential assignments
+  (`password:`, `credentials (if needed):`, tokens/keys) and phone-shaped
+  customer logins, and an opaque alphanumeric run is no longer camelCase-split
+  into a short mixed fragment (pure alphabetic words inside it still
+  contribute: `orderItem2` yields `order`). All 498 requests replayed with zero
+  leaked terms.
+- **Class-method references and git refs became active paths.**
+  `Magento/Sales/Model/Order::_canReorder` (3 requests), `origin/bug/SWA-634-
+  payment-result-reload` (3), and the earlier `origin/release/dryrun` class
+  were extracted as extensionless relative paths and consumed active-path
+  slots. `isPlausiblePath` now rejects `::` scope references and relative
+  paths rooted at git remote prefixes (`origin`, `upstream`, `refs`,
+  `remotes`); they stay prose/terms instead. Replay left only the known
+  `helper/provider/page/config` and `sales/reorder/allow` config-path noise
+  and one `Next.js` path entry.
+- **0.2.10 path/hostname fixes validated; 0.2.9 ordering held.** The new
+  window had 302 fitting requests, 182 reasoning tightenings, and 14
+  old-result batches (450 results truncated; 187 requests carried reasoning
+  trim). Zero warnings/errors, zero over-budget estimates (max 199,792).
+  Five requests carried both `truncated` and `reasoningTrimmed` when reasoning
+  trim left a tiny residual and the headroom sweep cut 33-53 old results.
+  `...C49Y40OG` switched from two result batches to reasoning trim and stayed
+  there; `...D7W3ctfu` trimmed reasoning for all 84 matched requests with
+  three crossover batches; `...4cQ7mUrB3G` ran eight result batches (212
+  results) then switched at 09:45:21Z to reasoning trim (`truncated` 0).
+  Provider-side cache misses (12 cold/eviction requests, including 185k and
+  194k full misses) accounted for most non-transform uncached tokens.
+- **Actual prompt drift persisted.** Actual provider prompts exceeded 200k on
+  98 of 497 matched requests (200,022-225,861; window weighted
+  estimate/actual 0.944, session ratios 0.917-0.958), so the documented
+  per-project tuning (`charsPerToken` ~3.4-3.6 or a lower `softCeiling`)
+  remains the lever; no estimator change.
+- **Validation.** 156 tests on Node 24.23.0, typecheck clean; three new
+  retrieval tests cover credential redaction, opaque mixed-case runs, and
+  method/git-ref path rejection. All 498 window requests replayed with zero
+  leaked credential terms and zero method/ref paths.
+
 ## 0.2.10 - 2026-12-17
 
 - **Path references in prose hid exact matches.** In the new 2026-12-16
