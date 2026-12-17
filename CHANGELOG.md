@@ -4,6 +4,54 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.10 - 2026-12-17
+
+- **Path references in prose hid exact matches.** In the new 2026-12-16
+  07:28:07Z-2026-12-17 05:58:12Z Magento container window (log extended to 1,093
+  JSONL lines / 2.66 MB; 346 requests, eight sessions, 37.6M estimated vs
+  40.0M actual prompt tokens), 15 requests quoted a file with a line suffix
+  (`AccountOrders.styles.ts:143-148`, `schema.graphqls:513+`, `order.ts:54`)
+  and 8 ended a path with sentence punctuation
+  (`/var/www/worktrees/session-ses_d820893f3ffez3ETHIRJM3Zo0e.`,
+  `ACFC/Magento/BFF.`). `PATH_CANDIDATE` swallowed the suffix or punctuation,
+  so the path could not exact-match any chunk path or bypass
+  `retrievalMinScore`. `buildQuery` now strips line/column/range suffixes and
+  trailing `.`/`:` before path validation and matching, and bare filenames
+  with line suffixes (`Order.php:57`) keep their cleaned basename.
+- **Bare DNS hostnames flooded retrieval terms.** In 29 requests the RDS
+  endpoint
+  `tk-dryrun2-cluster-cluster.cluster-cgeqvseveyas.ap-southeast-1.rds.amazonaws.com`
+  added `amazonaws`, `cgeqvseveyas`, `cluster`, `ap`, and `com` to the shadow
+  query; the endpoint stayed in the substantive user anchor for 29 requests.
+  Text tokenization now drops dotted candidates whose final label is a known
+  TLD that is not a file extension (with an optional `:port`), while
+  `Next.js`, `order.test.ts`, `schema.graphqls`, `README.md`, and
+  `Config.php` remain text. All 23 path cases and all 29 hostname-affected
+  requests were replayed against the new extraction with clean results.
+- **0.2.9 checks held.** Under 0.2.9 there were zero over-budget lines and no
+  warnings/errors in 346 requests; no request had both `truncated` and
+  `reasoningTrimmed`. `ses_d88101f21ffepRAcFrD7W3ctfu` after the 07:28:07Z
+  reload trimmed reasoning (114-129 parts) with `truncated` 0.
+  `ses_d81a8db38ffeeLImnUC49Y40OG` ran 13 old-result truncation batches (230
+  results, 665,389 uncached tokens) until 05:05:34Z, then switched to reasoning
+  trim (`truncated` 0, `reasoningTrimmed` 147, `eligible` 151, `noGain` 4) and
+  stayed there.
+- **Estimate drift observed.** The 200k soft ceiling held by the plugin's own
+  estimate (max 199,768), but the actual provider prompt exceeded 200k on 37
+  requests in `...C49Y40OG`, max 212,292 against 184,558 estimated at
+  03:53:17Z; that session's weighted estimate/actual ratio was 0.926 (median
+  0.937, range 0.814-1.313) on dense tabular/JSON tool results. The single
+  `charsPerToken: 4` ratio is the documented limitation: tune it down
+  (~3.4-3.6) or set a lower `softCeiling` for code/data-heavy projects. No
+  estimator change was made.
+- **Headroom validation.** In `...C49Y40OG`, raising
+  `truncateHeadroomRatio`/`truncateHeadroomTokens` to 0.50/100,000 in
+  simulation cut predicted uncached tokens 8.3% (1,589,971 -> 1,458,643) at
+  the same 230 truncated results and 11 batches; defaults stay 0.20/40,000.
+- **Validation.** 153 tests on Node 24.23.0, typecheck clean; regression tests
+  cover line-suffix and trailing-punctuation paths, bare hostname removal, and
+  file-like dotted names that are not hostnames.
+
 ## 0.2.9 - 2026-12-16
 
 - **Last-resort reasoning and tool-result truncation fought after the trim

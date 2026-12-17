@@ -216,6 +216,61 @@ test("buildQuery drops bare host:port fragments", () => {
   }
 })
 
+test("buildQuery strips line suffixes and trailing sentence punctuation from paths", () => {
+  const query = buildQuery(
+    [userMessage(
+      "check web/src/components/account/AccountOrders.styles.ts:143-148, "
+        + "bff/internal/transport/http/handler/customer_orders.go:42-57, "
+        + "Magenest/MobileApi/etc/schema.graphqls:513+, and Order.php:57. "
+        + "Also see /var/www/worktrees/session-ses_d820893f3ffez3ETHIRJM3Zo0e. "
+        + "and ACFC/Magento/BFF.",
+    )],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [
+    "web/src/components/account/AccountOrders.styles.ts",
+    "bff/internal/transport/http/handler/customer_orders.go",
+    "Magenest/MobileApi/etc/schema.graphqls",
+    "Order.php",
+    "/var/www/worktrees/session-ses_d820893f3ffez3ETHIRJM3Zo0e",
+    "ACFC/Magento/BFF",
+  ])
+  for (const noise of ["143", "148", "42", "57", "513"]) {
+    assert.equal(query.terms.has(noise), false, `unexpected term: ${noise}`)
+  }
+})
+
+test("buildQuery drops bare hostnames from query terms", () => {
+  const query = buildQuery(
+    [userMessage(
+      "verify tk-dryrun2-cluster-cluster.cluster-cgeqvseveyas.ap-southeast-1.rds.amazonaws.com "
+        + "and host.docker.internal:5432; also example.com",
+    )],
+    new Map(),
+  )
+
+  for (const noise of ["amazonaws", "cgeqvseveyas", "cluster", "ap", "com", "rds", "tk", "dryrun2", "internal", "host", "docker", "example", "5432"]) {
+    assert.equal(query.terms.has(noise), false, `unexpected term: ${noise}`)
+  }
+  assert.equal(query.terms.has("verify"), true)
+  assert.deepEqual(query.paths, [])
+})
+
+test("buildQuery keeps file-like dotted names that are not hostnames", () => {
+  const query = buildQuery(
+    [userMessage("inspect Next.js, order.test.ts, schema.graphqls, README.md, and app/config.php")],
+    new Map(),
+  )
+
+  assert.equal(query.paths.includes("Next.js"), true)
+  assert.equal(query.terms.has("order"), true)
+  assert.equal(query.terms.has("schema"), true)
+  assert.equal(query.terms.has("graphqls"), true)
+  assert.equal(query.terms.has("config"), true)
+  assert.equal(query.terms.has("php"), true)
+})
+
 test("buildQuery expands home-relative tilde paths", () => {
   const home = homedir().replace(/\\/g, "/").replace(/\/+$/, "")
   const query = buildQuery(

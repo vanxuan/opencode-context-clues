@@ -65,11 +65,53 @@ const FILE_EXTENSIONS = [
  * paths; text is sanitized whether or not the candidate is plausible.
  */
 const PATH_CANDIDATE = new RegExp(
-  String.raw`(?:~[\\/]|[\\/]?)(?:[\w.@:+-]+[\\/])+[\w.@:+-]+|[\w-]+\.(?:${FILE_EXTENSIONS.join("|")})\b`,
+  String.raw`(?:~[\\/]|[\\/]?)(?:[\w.@:+-]+[\\/])+[\w.@:+-]+|[\w-]+\.(?:${FILE_EXTENSIONS.join("|")})\b(?::\d+(?:[-+:]\d+)*\+?)?`,
   "g",
 )
 
 const URL_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"')]+/gi
+
+/** Line, column, and range suffixes attached to a path in prose (`file.ts:10-20`). */
+const PATH_SUFFIX = /(?::\d+(?:[-+:]\d+)*\+?)$/
+
+/**
+ * Trailing sentence punctuation is matched as part of a path because `.` and
+ * `:` are legal path characters. Strip it (and line suffixes) before matching
+ * so `.../session-abc.` and `AccountOrders.styles.ts:143-148` resolve to the
+ * actual file path instead of a path no chunk can match.
+ */
+function stripPathDecoration(value: string): string {
+  return value.replace(/[.:]+$/, "").replace(PATH_SUFFIX, "").replace(/[.:]+$/, "")
+}
+
+/**
+ * Bare DNS hostnames are prose, not query terms. A dotted identifier whose
+ * final label is a known TLD (and never a file extension such as `.js`, `.ts`,
+ * or `.md`) is dropped before tokenizing. On the 2026-12-17 Magento window the
+ * RDS endpoint contributed `amazonaws`, `cgeqvseveyas`, `cluster`, `ap`, and
+ * `com` to the query for 29 requests.
+ */
+const HOSTNAME_TLDS = new Set([
+  "com", "net", "org", "edu", "gov", "mil", "int", "io", "dev", "app", "ai",
+  "co", "cloud", "info", "biz", "me", "tv", "xyz", "shop", "store", "online",
+  "site", "tech", "space", "website", "host", "press", "club", "team", "works",
+  "zone", "link", "click", "page", "blog", "wiki", "art", "fun", "icu", "top",
+  "vip", "gg", "ly", "internal", "local", "localhost", "localdomain", "lan",
+  "corp", "home", "test", "example", "invalid",
+  "us", "uk", "vn", "de", "fr", "jp", "cn", "au", "ca", "nl", "se", "no", "fi",
+  "it", "es", "ch", "at", "be", "dk", "cz", "gr", "pt", "ro", "hu", "tr", "kr",
+  "in", "id", "sg", "my", "th", "ph", "hk", "tw", "nz", "za", "mx", "ar", "cl",
+  "pe", "br", "ru", "il", "ae", "sa", "eu", "asia",
+])
+
+const HOSTNAME_CANDIDATE = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,24})\b(?::\d+)?/gi
+
+function stripHostnames(text: string): string {
+  if (!text.includes(".")) return text
+  return text.replace(HOSTNAME_CANDIDATE, (match, tld: string) =>
+    HOSTNAME_TLDS.has(tld.toLowerCase()) ? " " : match,
+  )
+}
 
 /** First segments that are roots, so a path written without `/` still matches. */
 const KNOWN_ROOTS = new Set([
@@ -238,7 +280,8 @@ function extractPaths(text: string): string[] {
   if (!matches) return []
 
   const paths = new Set<string>()
-  for (const match of matches) {
+  for (const raw of matches) {
+    const match = stripPathDecoration(raw)
     if (!isPlausiblePath(match)) continue
     paths.add(normalizeExtractedPath(match))
   }
@@ -251,15 +294,16 @@ function extractPaths(text: string): string[] {
  * URLs are dropped entirely; ordinary prose pairs like `read/write` survive.
  */
 function stripTextPaths(text: string): string {
-  return text.replace(URL_PATTERN, " ").replace(PATH_CANDIDATE, (match) => {
-    if (match.includes("://")) return " "
+  const withoutPaths = text.replace(URL_PATTERN, " ").replace(PATH_CANDIDATE, (raw) => {
+    const match = stripPathDecoration(raw)
     if (isPlausiblePath(match)) return ` ${basename(match)} `
 
     const segments = match.split("/").filter(Boolean)
     const numeric = segments.length === 2
       && segments.some((segment) => /^[0-9.]+$/.test(segment))
-    return numeric || isHostPortFragment(match) ? " " : match
+    return numeric || isHostPortFragment(match) ? " " : raw
   })
+  return stripHostnames(withoutPaths)
 }
 
 /** Split identifiers and paths into lowercase terms, dropping stopwords. */
