@@ -141,6 +141,12 @@ const KNOWN_ROOTS = new Set([
 /** Relative refs that are git remote/branch names, not working-tree paths. */
 const GIT_REMOTE_PREFIXES = new Set(["origin", "upstream", "refs", "remotes"])
 
+/** Framework/product names that look like dotted filenames but are prose. */
+const NON_FILE_DOTTED = new Set([
+  "next.js", "nuxt.js", "vue.js", "node.js", "react.js", "express.js",
+  "three.js", "d3.js", "alpine.js", "ember.js", "backbone.js", "angular.js",
+])
+
 export interface RetrievalChunk {
   readonly id: string
   readonly callId: string
@@ -265,6 +271,7 @@ function isPlausiblePath(value: string): boolean {
   // PHP/C++/Rust scope references such as
   // `Magento/Sales/Model/Order::_canReorder` are prose, not files.
   if (normalized.includes("::")) return false
+  if (NON_FILE_DOTTED.has(normalized.toLowerCase())) return false
 
   const extension = /\.([a-z0-9]+)$/i.exec(normalized)?.[1]?.toLowerCase()
   if (extension && (FILE_EXTENSIONS as readonly string[]).includes(extension)) return true
@@ -285,12 +292,27 @@ function isPlausiblePath(value: string): boolean {
   // `/account/return/12899` (Magento window, 2026-12-15) is not a file path.
   if (normalized.startsWith("/") && !KNOWN_ROOTS.has(first.toLowerCase())) return false
 
+  // Extensionless relative paths are usually slash-separated prose lists
+  // (`helper/provider/page/config`, `show/hide/re-init`, `W/L/D`). Require a
+  // code-like segment (uppercase/underscore) and no all-single-letter chains;
+  // real Magento-style paths such as `ACFC/Magento/BFF` still pass.
+  if (!normalized.startsWith("/")) {
+    if (segments.every((segment) => segment.length <= 1)) return false
+    if (/\/etc$/i.test(normalized)) return false
+    if (!segments.some((segment) => /[A-Z_]/.test(segment) || /^\.[^/]+/.test(segment))) return false
+  }
+
   return true
 }
 
 /** Keep the leading slash (or drive) so text paths can match tool-call paths. */
 function normalizeExtractedPath(value: string): string {
-  const normalized = normalizePath(value)
+  let normalized = normalizePath(value)
+  // Docker/SCP-style `container:/abs/path` references name a path on another
+  // host; keep the path so it can match `/abs/path`. A one-letter drive like
+  // `C:/repo` is not a host prefix.
+  const hostPath = /^[A-Za-z][A-Za-z0-9._-]+:(\/.*)$/.exec(normalized)
+  if (hostPath) normalized = hostPath[1]!
   if (/^[a-z]:\//i.test(normalized)) return normalized
   if (normalized.startsWith("/")) return normalized
 
@@ -307,9 +329,9 @@ function extractPaths(text: string): string[] {
 
   const paths = new Set<string>()
   for (const raw of matches) {
-    const match = stripPathDecoration(raw)
+    const match = normalizeExtractedPath(stripPathDecoration(raw))
     if (!isPlausiblePath(match)) continue
-    paths.add(normalizeExtractedPath(match))
+    paths.add(match)
   }
   return [...paths]
 }
@@ -321,7 +343,7 @@ function extractPaths(text: string): string[] {
  */
 function stripTextPaths(text: string): string {
   const withoutPaths = text.replace(URL_PATTERN, " ").replace(PATH_CANDIDATE, (raw) => {
-    const match = stripPathDecoration(raw)
+    const match = normalizeExtractedPath(stripPathDecoration(raw))
     if (isPlausiblePath(match)) return ` ${basename(match)} `
 
     const segments = match.split("/").filter(Boolean)
@@ -576,27 +598,40 @@ export function buildQuery(
 
   if (anchor && !used.includes(anchor)) used.unshift(anchor)
 
-  for (const message of used) {
-    const user = message.role === "user"
-
+  // Paths are capped at QUERY_PATH_LIMIT; keep the task anchor's paths and
+  // the newest contributing messages first so old window paths cannot crowd
+  // out the file the user just named (2026-12-18: the new prompt's
+  // `/tmp/context-clues.log` fell off after eight stale paths from earlier
+  // messages).
+  const pathMessages = anchor
+    ? [anchor, ...used.filter((message) => message !== anchor).reverse()]
+    : [...used].reverse()
+  for (const message of pathMessages) {
     for (const part of partsOf(message.content)) {
       if (!isRecord(part)) continue
-
       if (part.type === "text" && typeof part.text === "string") {
-        const text = redactCredentials(part.text)
-        for (const path of extractPaths(text)) paths.add(path)
-        addText(stripTextPaths(text), user ? 3 : 1)
+        for (const path of extractPaths(redactCredentials(part.text))) paths.add(path)
         continue
       }
-
       if (part.type === "tool-call") {
         const id = typeof part.id === "string" ? part.id : undefined
         const call = id ? toolCalls.get(id) : undefined
         if (!call) continue
-        for (const path of getFilePaths(call.name, call.input)) {
-          paths.add(normalizePath(path))
+        for (const raw of getFilePaths(call.name, call.input)) {
+          const path = normalizePath(raw)
+          if (!path || path === "." || path === "/") continue
+          paths.add(path)
         }
       }
+    }
+  }
+
+  for (const message of used) {
+    const user = message.role === "user"
+    for (const part of partsOf(message.content)) {
+      if (!isRecord(part) || part.type !== "text" || typeof part.text !== "string") continue
+      const text = redactCredentials(part.text)
+      addText(stripTextPaths(text), user ? 3 : 1)
     }
   }
 

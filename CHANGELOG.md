@@ -4,6 +4,49 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.12 - 2026-12-18
+
+- **Stale paths crowded the current prompt's file out of the query.**
+  In the 2026-12-18 local shadow window (`C:\tmp\context-clues.log`, 1,523
+  records / 3.06 MB; 0.2.11 portion 291 requests across five sessions, zero
+  warnings/errors, zero over-budget estimates, max estimate 199,742), the
+  last task-anchor request (`06:47:28Z`) logged eight paths from old window
+  messages; the prompt's `/tmp/context-clues.log` was crowded out or
+  represented as `magento:/tmp/context-clues.log`, which cannot exact-match
+  the captured `/tmp/context-clues.log` chunk path. Path collection now
+  orders the task anchor first and then contributing messages newest-first
+  before applying the eight-path cap, drops tool-call paths that are `.` or
+  `/`, and strips a `container:/abs/path` host prefix (single-letter Windows
+  drives are preserved). Replay of all 291 requests changed 40 path sets and
+  made the anchor file the first active path.
+- **Framework names and slash prose remained false paths.** The window still
+  logged `Next.js` (2), `.` (4), `W/L/D` (5), `concat/mix/NNC1` (3),
+  `show/hide/re-init` (3), `selecting/stopping/dismissing` (3),
+  `feedback/email/group` (2), `email/WhatsApp/Telegram/etc` (2),
+  `helper/provider/page/config` (2), `sales/reorder/allow` (2), and
+  `node_modules/@capacitor/core` (4). Framework product names (`Next.js`,
+  `Vue.js`, `Node.js`, ...) are now rejected as paths while remaining text
+  terms. Extensionless relative paths now require a code-like segment
+  (uppercase, underscore, or dotfile), reject single-letter chains, and
+  reject `/etc` prose tails; `ACFC/Magento/BFF` and real multi-segment paths
+  remain. Replay left no `.`/`Next.js`/host-prefix/method/git-ref entries;
+  `concat/mix/NNC1`-style uppercase-list noise and directory-only tool-call
+  paths (`src/app`, `node_modules/@capacitor/core`) remain.
+- **0.2.11 fixes and 0.2.9 ordering validated.** No credential terms, line
+  suffixes, trailing punctuation, method/git-ref paths, or bare hostname
+  labels remained in 291 requests. Provider-side usage still crossed 200k
+  actual prompts on 78 of 291 matched requests (max 227,037; weighted
+  estimate/actual 0.899, and 0.819 in the 58-request `my-pixijs-cc` reasoning
+  session); the single
+  ratio is the documented tuning knob (`charsPerToken` ~3.4-3.6 or a lower
+  `softCeiling`). Seven old-result batches truncated 114 results (5 in
+  `my-srekf-nav`, 2 in the context-clues session); reasoning trim ran on
+  9 requests in the context-clues session and on all 58 requests in
+  `my-pixijs-cc`, with no request carrying both transforms in this window.
+- **Validation.** 160 tests on Node 24.23.0, typecheck clean; four new
+  retrieval tests cover framework dotted prose, slash lists, container-path
+  prefixes, anchor/recent path ordering, and dot tool paths.
+
 ## 0.2.11 - 2026-12-17
 
 - **Credential fragments leaked into retrieval query terms and the debug log.**

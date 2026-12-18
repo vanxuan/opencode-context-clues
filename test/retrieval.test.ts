@@ -257,18 +257,72 @@ test("buildQuery drops bare hostnames from query terms", () => {
   assert.deepEqual(query.paths, [])
 })
 
-test("buildQuery keeps file-like dotted names that are not hostnames", () => {
+test("buildQuery keeps file-like dotted names as text but not framework names as paths", () => {
   const query = buildQuery(
     [userMessage("inspect Next.js, order.test.ts, schema.graphqls, README.md, and app/config.php")],
     new Map(),
   )
 
-  assert.equal(query.paths.includes("Next.js"), true)
+  assert.equal(query.paths.includes("Next.js"), false)
   assert.equal(query.terms.has("order"), true)
   assert.equal(query.terms.has("schema"), true)
   assert.equal(query.terms.has("graphqls"), true)
   assert.equal(query.terms.has("config"), true)
   assert.equal(query.terms.has("php"), true)
+  // `next` is a continuation word, so only `js` from Next.js is a term.
+  assert.equal(query.terms.has("js"), true)
+})
+
+test("buildQuery drops slash-separated prose lists as paths", () => {
+  const query = buildQuery(
+    [userMessage("check helper/provider/page/config, show/hide/re-init, W/L/D, and src/app behavior")],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [])
+  assert.equal(query.terms.has("helper"), true)
+  assert.equal(query.terms.has("hide"), true)
+})
+
+test("buildQuery strips a host prefix from a container path reference", () => {
+  const query = buildQuery(
+    [userMessage("analyze /tmp/context-clues.log in container magento, same as magento:/tmp/context-clues.log")],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, ["/tmp/context-clues.log"])
+})
+
+test("buildQuery keeps anchor and recent paths before older window paths", () => {
+  const messages = [
+    callMessage("call-1", "read", { path: "src/one.ts" }),
+    callMessage("call-2", "read", { path: "src/two.ts" }),
+    callMessage("call-3", "read", { path: "src/three.ts" }),
+    callMessage("call-4", "read", { path: "src/four.ts" }),
+    callMessage("call-5", "read", { path: "src/five.ts" }),
+    callMessage("call-6", "read", { path: "src/six.ts" }),
+    callMessage("call-7", "read", { path: "src/seven.ts" }),
+    callMessage("call-8", "read", { path: "src/eight.ts" }),
+    userMessage("analyze /tmp/context-clues.log in container magento for bug fixing"),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages), 8)
+
+  assert.equal(query.paths.length, 8)
+  assert.equal(query.paths[0], "/tmp/context-clues.log")
+  assert.equal(query.paths[1], "src/eight.ts")
+  assert.equal(query.paths.includes("src/one.ts"), false)
+})
+
+test("buildQuery ignores dot directory tool paths", () => {
+  const messages = [
+    callMessage("call-1", "grep", { path: "." }),
+    callMessage("call-2", "read", { path: "src/app/core.ts" }),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages))
+
+  assert.deepEqual(query.paths, ["src/app/core.ts"])
 })
 
 test("buildQuery expands home-relative tilde paths", () => {
