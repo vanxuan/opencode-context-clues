@@ -27,6 +27,13 @@ const STOPWORDS = new Set([
   "now", "new", "use", "used", "using",
   "am", "an", "as", "at", "be", "by", "do", "if", "in", "is", "it", "me", "my",
   "no", "of", "on", "or", "so", "to", "up", "us", "we", "please",
+  // Common Vietnamese function words after diacritic folding. They appear in
+  // almost every Vietnamese prompt or report and would otherwise dilute the
+  // bounded BM25 query (Magento 2026-12-21 window: `cho` 27 requests).
+  "cho", "cua", "va", "la", "co", "mot", "nhung", "voi", "khi", "nay", "tu",
+  "trong", "tren", "duoi", "duoc", "khong", "cung", "nhu", "thi", "ma", "da",
+  "dang", "se", "can", "phai", "lam", "roi", "nha", "nhe", "bi", "de", "den",
+  "di", "ra", "vao", "len", "xuong", "sang",
 ])
 
 /**
@@ -47,7 +54,7 @@ const MAX_TERM_WEIGHT = 6
  * wrappers and job ids, not the person's request, and must never become the
  * task anchor or contribute bag-of-words terms.
  */
-const INJECTED_TEXT = /^\s*<(?:background|task|subagent|shell|command|system|environment|instructions)[a-z-]*(?:\s|>)/i
+const INJECTED_TEXT = /^\s*(?:<(?:background|task|subagent|shell|command|system|environment|instructions)[a-z-]*(?:\s|>)|Instructions from:\s+\S|User requested that active blocking work be moved to the background\.)/i
 
 const FILE_EXTENSIONS = [
   "ts", "tsx", "js", "jsx", "mjs", "cjs",
@@ -354,11 +361,24 @@ function stripTextPaths(text: string): string {
   return stripHostnames(withoutPaths)
 }
 
+/**
+ * Fold Latin diacritics (including Vietnamese) so accented words stay whole
+ * instead of splitting into short fragments (`trạng` -> `tr` + `ng`,
+ * `giống` -> `gi` + `ng`). `đ`/`Đ` does not decompose under NFD.
+ */
+function foldText(text: string): string {
+  return text
+    .normalize("NFKC")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+}
+
 /** Split identifiers and paths into lowercase terms, dropping stopwords. */
 export function tokenize(text: string): string[] {
   if (!text) return []
-  return text
-    .normalize("NFKC")
+  return foldText(text)
     // Split camelCase only when the uppercase letter starts a word
     // (`fooBar` -> `foo Bar`, `v2Beta` -> `v2 Beta`). A digit alone is not a
     // boundary: uppercase hex/ID runs such as a 64-char SHA256 have digits
@@ -500,6 +520,10 @@ function isOpaqueTerm(term: string): boolean {
   return /\d/.test(term)
 }
 
+function isWeakNumber(token: string): boolean {
+  return /^\d+$/.test(token) && (token.length < 3 || token.startsWith("0"))
+}
+
 /**
  * Query-side tokenization. Opaque alphanumeric runs are not camelCase-split:
  * a random value such as `y6fvktMhb5EADYU1oy0B` split at `t|Mhb` into
@@ -511,15 +535,17 @@ function isOpaqueTerm(term: string): boolean {
  */
 function queryTokens(text: string): string[] {
   const tokens: string[] = []
-  const redacted = redactCredentials(text).normalize("NFKC")
+  const redacted = foldText(redactCredentials(text))
   for (const run of redacted.split(/[^A-Za-z0-9]+/)) {
     if (!run) continue
     if (!isOpaqueTerm(run)) {
-      tokens.push(...tokenize(run))
+      for (const token of tokenize(run)) {
+        if (!isWeakNumber(token)) tokens.push(token)
+      }
       continue
     }
     for (const token of tokenize(run)) {
-      if (isOpaqueTerm(token) || /\d/.test(token)) continue
+      if (isOpaqueTerm(token) || /\d/.test(token) || isWeakNumber(token)) continue
       tokens.push(token)
     }
   }

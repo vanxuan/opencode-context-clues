@@ -2,7 +2,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![node](https://img.shields.io/badge/node-%3E%3D20-informational)](package.json)
-[![tests](https://img.shields.io/badge/tests-153%20passing-brightgreen)](test)
+[![tests](https://img.shields.io/badge/tests-166%20passing-brightgreen)](test)
 
 A per-call context governor for [OpenCode 2](https://opencode.ai). It measures
 the outgoing model request and tightens old tool results, reasoning, and
@@ -410,9 +410,9 @@ Phase 1 ships the observation half only. Shadow capture happens inside the `enfo
 
 1. captures the original text of a tool result when truncation replaces it,
 2. chunks it at line boundaries (~2,000 characters with a small overlap),
-3. builds a deterministic query from the last four contributing messages plus the most recent **substantive** user message as a task anchor (user text weighted highest, active file paths strongest; tool-result-only messages are skipped so parallel results cannot crowd out the call; host-injected `<background-result ...>` messages are skipped so shell job ids and command wrappers never become the anchor; continuation messages like "continue" or "please carry out the nex phase" are skipped),
+3. builds a deterministic query from the last four contributing messages plus the most recent **substantive** user message as a task anchor (user text weighted highest, active file paths strongest; tool-result-only messages are skipped so parallel results cannot crowd out the call; host-injected `<background-result ...>` messages, `Instructions from: <file>` instruction blocks, and host `User requested that active blocking work be moved to the background.` notices are skipped so shell job ids, command wrappers, and dependency AGENTS rules never become the anchor; continuation messages like "continue" or "please carry out the nex phase" are skipped),
 4. requires at least two substantive terms or an active path, so a continuation-only request retrieves nothing,
-5. counts each term once per message with a weight cap, so repetition cannot inflate the score, and drops opaque identifiers and credential-like tokens (long hex strings, mixed letter/digit hashes) while keeping pure numbers such as a ticket id. Credential assignments in prose (`password: ...`, `credentials (if needed): ...`, tokens/keys) and phone-shaped customer logins are redacted before term extraction, and an opaque alphanumeric run is not camelCase-split into a short mixed fragment (`y6fvktMhb5EADYU1oy0B` used to leak `y6fvkt`; pure alphabetic words like `orderItem2` -> `order` still contribute) (0.2.11),
+5. counts each term once per message with a weight cap, so repetition cannot inflate the score, and drops opaque identifiers and credential-like tokens (long hex strings, mixed letter/digit hashes) while keeping pure numbers such as a ticket id of three or more digits that does not start with zero (`647`, `7000000743`; two-digit numbers and leading-zero price fragments like `090` are dropped). Credential assignments in prose (`password: ...`, `credentials (if needed): ...`, tokens/keys) and phone-shaped customer logins are redacted before term extraction, and an opaque alphanumeric run is not camelCase-split into a short mixed fragment (`y6fvktMhb5EADYU1oy0B` used to leak `y6fvkt`; pure alphabetic words like `orderItem2` -> `order` still contribute) (0.2.11). Latin diacritics, including Vietnamese `đ`/`Đ`, are folded before splitting so accented words stay whole (`trạng thái` -> `trang thai`, `giống` -> `giong`) and common Vietnamese function words are stopwords; injected instruction files and host background notices are excluded from the window (0.2.14),
 6. ranks the chunks with BM25 plus a path-match boost, caps selection at two chunks per source call, and drops hits below the `retrievalMinScore` of `30` (exact path matches bypass it, unless the path belongs to the current tool call);
 7. logs the result at debug level.
 

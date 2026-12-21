@@ -4,6 +4,36 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.14 - 2026-12-21
+
+- **Host-injected instruction files became the task anchor.** In the
+  2026-12-21 Magento container window after 0.2.13 (`/tmp/context-clues.log`,
+  725 records / 717 requests across 5 sessions, zero over-budget, max 199,919,
+  zero warnings), the host injected `Instructions from:
+  /var/www/html/ecom-headless/node_modules/next/AGENTS.md` as a synthetic
+  user-role message. `isInjectedMessage` only matched `<background-result ...>`
+  and similar angle-bracket wrappers, so the Next.js rules contributed terms
+  (`apis` -> `ap`, 28 requests) and made the dependency file an active path
+  (`node_modules/next/AGENTS.md` 28 times). The host's synthetic
+  `User requested that active blocking work be moved to the background.`
+  notice was also counted. Both forms are now skipped like other host
+  injections, before anchor choice and path/term extraction.
+- **Vietnamese diacritics split words into short query noise.** One user
+  message with `Thêm màu xanh cho điểm cộng và màu đỏ cho điểm trừ giống ACFC`
+  produced `gi`, `ng`, `tr`, and `cho` (27 requests each for `cho`/`gi`, 16
+  `ng`, 11 `tr`) because tokenization split on non-ASCII letters; `ap` came
+  from camelCase splitting `APIs`. Tokenization and query tokenization now
+  fold Latin diacritics (`đ`/`Đ` included) before splitting, and common
+  Vietnamese function words join the English stopword set. `trạng thái` ->
+  `trang thai`, `giống` -> `giong`, `trừ` -> `tru`.
+- **Numeric fragments from prices entered the query.** `4.090.000,00 đ`
+  contributed `090` (3 requests) and two-digit numbers (`11`, `12`, `15`, ...)
+  also appeared. Query tokenization now drops pure numbers shorter than three
+  digits and leading-zero numbers, while keeping ticket/order numbers such as
+  `647`, `641`, `594`, and `7000000743`.
+- **Validation.** 166 tests on Node 24.23.0, typecheck clean; new tests cover
+  both injected forms, the field Vietnamese sentence and weak numbers.
+
 ## 0.2.13 - 2026-12-21
 
 - **Sub-threshold old results kept a saturated session over budget.** In the

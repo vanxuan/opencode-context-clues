@@ -428,6 +428,49 @@ test("buildQuery skips injected background-result messages and their ids", () =>
   assert.ok(query.paths.includes("src/checkout.ts"))
 })
 
+test("buildQuery skips host-injected Instructions-from files and background notices", () => {
+  const instruction = userMessage(
+    "Instructions from: /var/www/html/ecom-headless/node_modules/next/AGENTS.md\n"
+      + "## This is NOT the Next.js you know\n"
+      + "This version has breaking changes — APIs, conventions, and file structure may all differ.",
+  )
+  const notice = userMessage(
+    "User requested that active blocking work be moved to the background. "
+      + "Backgrounded work: - shell: git add src/checkout.ts",
+  )
+  const messages = [
+    userMessage("fix the checkout discount"),
+    instruction,
+    notice,
+    callMessage("call-1", "read", { path: "src/checkout.ts" }),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages), 3)
+
+  assert.equal(query.window.injected, 2)
+  for (const term of ["instructions", "node", "modules", "next", "apis", "ap", "conventions", "background", "blocking", "backgrounded"]) {
+    assert.equal(query.terms.has(term), false, `unexpected injected term ${term}`)
+  }
+  assert.equal(query.terms.has("checkout"), true)
+  assert.equal(query.paths.some((path) => path.includes("node_modules")), false)
+  assert.ok(query.paths.includes("src/checkout.ts"))
+})
+
+test("buildQuery folds Vietnamese diacritics and drops weak numbers", () => {
+  const query = buildQuery(
+    [userMessage('Thêm màu xanh cho điểm cộng và màu đỏ cho điểm trừ giống ACFC, xem 4.090.000,00 đ và PR 12, ticket SWA-647.')],
+    new Map(),
+  )
+
+  for (const term of ["trang", "tr", "ng", "gi", "cho", "va", "090", "000", "00", "12"]) {
+    assert.equal(query.terms.has(term), false, `unexpected noise term ${term}`)
+  }
+  for (const term of ["mau", "xanh", "diem", "cong", "tru", "giong", "acfc", "647"]) {
+    assert.equal(query.terms.has(term), true, `missing folded term ${term}`)
+  }
+  assert.deepEqual(tokenize("Điểm kiểm tra trạng thái"), ["diem", "kiem", "tra", "trang", "thai"])
+})
+
 test("tokenize keeps uppercase hash and ID runs whole", () => {
   const digest = "A3E19B77E4C95470926AC69B6EE84F2A23EA584B496E5B5E29D3B0AE6081D2F4"
 
