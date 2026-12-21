@@ -57,9 +57,11 @@ For every model dispatch it:
    rewriting every eligible old result would still leave the request over
    budget; in that case old results stay intact if the trim alone fits. A
    still-over request first compacts old committed caps whose excerpt is much
-   larger than `placeholderTokens`. With `maxToolInputTokens` set, it can also
-   cap long strings inside old tool-call inputs whose result is already a
-   committed stub.
+   larger than `placeholderTokens`. With `smallResultLastResort` set, it can
+   also stub old results at or below `minToolResultTokens` down to a
+   header-only placeholder, and with `maxToolInputTokens` set it can cap long
+   strings inside old tool-call inputs whose result is already a committed
+   stub (including results committed by that sweep).
 7. Optionally caps `event.options.maxTokens`.
 
 It preserves message envelopes and every tool-result `id`/`name`, so tool
@@ -124,7 +126,8 @@ to 03:36 (actual prompt 209,175).
 | `trimReasoning` | `"off"` | `off` or `last-resort`. The latter replaces every eligible old plain reasoning part in one pass, after tool-result truncation when old results can fit the request, or before it when even rewriting every eligible old result cannot fit it. One pass keeps the trim frontier at the tail and the cached prefix stable. Signed, encrypted, and redacted reasoning is never touched; provider metadata that only names the reasoning field is preserved. |
 | `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; `0` disables the pass. |
 | `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. `0` disables the pass. |
-| `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, deduplication, and tool-input capping). |
+| `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old-stub compaction, and reasoning trim, replace each old non-protected result at or below `minToolResultTokens` with a header-only stub, skipping results where the stub would not be smaller. Takes the whole old prefix in one pass and commits the stubs, so their call inputs become eligible for `maxToolInputTokens` in the same request. Off by default so `minToolResultTokens` keeps protecting small outputs. |
+| `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, deduplication, small-result last-resort stubbing, and tool-input capping). |
 | `deduplicate` | `true` | Collapse later copies of an identical call to a pointer at the first output. |
 | `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |
 | `protectedTools` | see below | Tool names or globs whose results are never rewritten. |
@@ -243,7 +246,15 @@ riding the ceiling. Routing metadata is kept without blocking the trim: an
 `itemId`, a `reasoningField`, an empty `signature`, and
 `reasoningEncryptedContent: null` carry no payload of their own. Metadata that
 can replay the reasoning text (`reasoningDetails`) or any unrecognized key is
-left alone. Then `maxToolInputTokens` caps long strings inside old tool-call
+left alone. `smallResultLastResort` then sweeps old results at or below
+`minToolResultTokens`: the normal sweep skips them so an ordinary overflow
+does not sacrifice small outputs, but a saturated session that has already
+stubbed every larger eligible result can still carry hundreds of them. The
+2026-12-21 Magento window held 357 such results for ~30.7k tokens in one
+request (about 18.6k above their header-only stubs); the whole old prefix is
+stubbed in one pass, skipping any result whose stub would not be smaller, and
+committing those results lets the input cap see their calls in the same
+request. Then `maxToolInputTokens` caps long strings inside old tool-call
 inputs whose result is already a committed stub; only calls outside the
 protected tail are eligible, and the whole prefix is capped in one pass for the
 same cache reason. A 2026-12-13 window showed why this lever matters: 23 calls
@@ -288,9 +299,10 @@ matching `disabled` line with the registration count and lifetime. Every line
 carries `pid`, `workspace`, `projectID`, and a per-setup `setupId`, so one shared
 log file can be attributed across worktrees and host restarts. Per request,
 `logLevel: "debug"` logs one `context budget checked` line per request that fit
-without a rewrite, `tightened old tool results` when result truncation,
-deduplication, or old-stub compaction ran, and `tightened context` when only the
-last-resort reasoning, tool-input, or recent-result pass ran. Each line carries
+without a rewrite, `tightened old tool results` when result truncation
+(including the last-resort small-result sweep), deduplication, or old-stub
+compaction ran, and `tightened context` when only the last-resort reasoning,
+tool-input, or recent-result pass ran. Each line carries
 `messages`, `systemParts`, `toolCount`, and `headroomTokens` so a fixed-cost
 estimate, the batch target, and the request that produced them can be compared. Besides the `residual` breakdown, the line carries a
 `diagnostics` block with counts and the five largest tool results:
@@ -321,7 +333,7 @@ estimate, the batch target, and the request that produced them can be compared. 
 }
 ```
 
-`eligible` means the truncation pass could rewrite that result on the next request. This is the data for tuning `keepRecentTokens`, `minToolResultTokens`, `protectedTools`, and `dedupeTools`. `otherParts` ranks the non-text part groups that make up the payload side of the `other` residual (images and file attachments are common); message and part envelopes are not included. `envelope` is the structural cost of message and part wrappers, and `otherPayload` is the full non-text payload total, so `envelope + otherPayload` equals the `other` field of `residual`. String user and assistant turns are attributed to `userText`/`assistantText`, not `other`. A non-zero `reshrunk` means the request was still over after the old-result sweep and old committed caps were compacted to `placeholderTokens`-sized stubs. A non-zero `inputsTrimmed` means old tool-call inputs were capped (`maxToolInputTokens`) on a request that was still over after result truncation and reasoning.
+`eligible` means the truncation pass could rewrite that result on the next request. This is the data for tuning `keepRecentTokens`, `minToolResultTokens`, `protectedTools`, and `dedupeTools`. `otherParts` ranks the non-text part groups that make up the payload side of the `other` residual (images and file attachments are common); message and part envelopes are not included. `envelope` is the structural cost of message and part wrappers, and `otherPayload` is the full non-text payload total, so `envelope + otherPayload` equals the `other` field of `residual`. String user and assistant turns are attributed to `userText`/`assistantText`, not `other`. A non-zero `reshrunk` means the request was still over after the old-result sweep and old committed caps were compacted to `placeholderTokens`-sized stubs. A non-zero `reshrunk` means the request was still over after the old-result sweep and old committed caps were compacted to `placeholderTokens`-sized stubs. A non-zero `smallResultsTrimmed` means the optional last-resort sweep stubbed sub-threshold old results (`smallResultLastResort`). A non-zero `inputsTrimmed` means old tool-call inputs were capped (`maxToolInputTokens`) on a request that was still over after result truncation and reasoning. The periodic over-budget episode lines repeat `smallResultsTrimmed` and `inputsTrimmed` alongside `truncated`/`reshrunk`/`recentCapped` so the last-resort passes are visible without the per-request line.
 
 When the last-resort pass finds old reasoning, the same line carries a compact
 `reasoningTrim` block:

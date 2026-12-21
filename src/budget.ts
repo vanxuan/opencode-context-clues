@@ -42,6 +42,11 @@ export interface FitContextInput {
    * already committed to the ledger. `0` or absent disables the pass.
    */
   readonly maxToolInputTokens?: number
+  /**
+   * Last-resort sweep of old tool results at or below `minToolResultTokens`.
+   * Off or absent leaves them alone.
+   */
+  readonly smallResultLastResort?: boolean
   readonly charsPerToken: number
   readonly truncateToolResults: boolean
   /** Tool-call index for argument-aware protection and deduplication. */
@@ -92,6 +97,11 @@ export interface FitContextResult {
    * ledger text still keeps the session over budget.
    */
   readonly reshrunk: number
+  /**
+   * Old sub-threshold tool results stubbed on this request by the last-resort
+   * small-result sweep. Zero unless `smallResultLastResort` is enabled.
+   */
+  readonly smallResultsTrimmed: number
   /** Old tool-call inputs whose long string values were capped on this request. */
   readonly inputsTrimmed: number
   /** Rewrites restored from the ledger on this request. */
@@ -1313,6 +1323,59 @@ function shrinkCommittedResults(
 }
 
 /**
+ * Last-resort sweep of old tool results at or below `minToolResultTokens`.
+ *
+ * The normal sweep leaves small results alone because replacing them is not
+ * worth the lost content on an ordinary overflow. In a saturated session every
+ * larger eligible result is already a committed stub, yet hundreds of small
+ * outputs can still add up: the 2026-12-21 Magento window carried 357 results
+ * at or below 200 tokens for ~30.7k tokens in one request, about 18.6k above
+ * their header-only stubs. This sweep runs only when the request is still over
+ * budget after the larger-result passes, replaces each eligible small result
+ * with a header-only stub when that stub is smaller, and takes the whole old
+ * prefix in one pass so the rewrite frontier stays at the protected-tail
+ * boundary. Committing those results also lets `capToolCallInputs` collapse
+ * their call inputs in the same request.
+ */
+function trimSmallResults(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  input: FitContextInput,
+): { count: number; saved: number } {
+  if (input.smallResultLastResort !== true) return { count: 0, saved: 0 }
+
+  let count = 0
+  let saved = 0
+
+  for (let index = 0; index < protectedFrom; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+
+    for (const part of partsOf(message.content)) {
+      if (!isToolResultPart(part)) continue
+      if (input.ledger?.has(part.id)) continue
+      if (isProtected(part, input)) continue
+
+      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      if (oldTokens > input.minToolResultTokens) continue
+
+      const text = placeholderFor(part, oldTokens, input, false)
+      const replacement = replacementResult(part.result, text)
+      const newTokens = estimateTokens(replacement, input.charsPerToken)
+      if (newTokens >= oldTokens) continue
+
+      notifyRewrite(input, part, textOf(part.result.value), "truncated")
+      part.result = replacement
+      input.ledger?.set(part.id, { kind: "truncated", text })
+      count += 1
+      saved += oldTokens - newTokens
+    }
+  }
+
+  return { count, saved }
+}
+
+/**
  * Cap long strings inside old tool-call inputs.
  *
  * The truncation sweep only targets tool *results*, but a request carries the
@@ -1473,6 +1536,7 @@ export function fitContext(input: FitContextInput): FitContextResult {
   let reasoningSkipReasons: ReasoningSkipCounts = { signed: 0, encrypted: 0, metadata: 0, other: 0 }
   let recentCapped = 0
   let reshrunk = 0
+  let smallResultsTrimmed = 0
   let inputsTrimmed = 0
   let reapplied = 0
 
@@ -1547,6 +1611,12 @@ export function fitContext(input: FitContextInput): FitContextResult {
           currentTokens -= trimmed.saved
         }
 
+        if (currentTokens > input.availableTokens && input.smallResultLastResort === true) {
+          const trimmed = trimSmallResults(messages, protectedFrom, input)
+          smallResultsTrimmed = trimmed.count
+          currentTokens -= trimmed.saved
+        }
+
         if (currentTokens > input.availableTokens && (input.maxToolInputTokens ?? 0) > 0) {
           const capped = capToolCallInputs(messages, protectedFrom, input)
           inputsTrimmed = capped.count
@@ -1575,6 +1645,7 @@ export function fitContext(input: FitContextInput): FitContextResult {
     reasoningSkipReasons,
     recentCapped,
     reshrunk,
+    smallResultsTrimmed,
     inputsTrimmed,
     reapplied,
     protectedFrom,

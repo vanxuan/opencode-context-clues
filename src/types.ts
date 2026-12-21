@@ -80,6 +80,17 @@ export interface Options {
    * `0` disables the pass.
    */
   readonly maxToolInputTokens: number
+  /**
+   * Last-resort sweep of old tool results at or below `minToolResultTokens`.
+   * When a request is still over budget after the normal sweep, old-stub
+   * compaction, reasoning trim, and tool-input handling, each eligible small
+   * result is replaced with a header-only stub when that stub is smaller. The
+   * sweep takes the whole old prefix in one pass, so its cache frontier stays
+   * at the protected-tail boundary, and committing those results makes their
+   * call inputs eligible for `maxToolInputTokens` in the same request. Off by
+   * default so `minToolResultTokens` keeps protecting small outputs.
+   */
+  readonly smallResultLastResort: boolean
   /** Master switch for request rewriting: size truncation and deduplication. */
   readonly truncateToolResults: boolean
   /** Collapse repeated calls with identical arguments and output to a pointer at the first output. */

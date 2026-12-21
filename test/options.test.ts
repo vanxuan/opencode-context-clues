@@ -26,6 +26,7 @@ test("parseOptions keeps valid values", () => {
     trimReasoning: "last-resort",
     maxRecentToolResultTokens: 50_000,
     maxToolInputTokens: 2_000,
+    smallResultLastResort: true,
     truncateToolResults: false,
     deduplicate: false,
     dedupeTools: [" read ", "", "read", "glob"],
@@ -61,6 +62,7 @@ test("parseOptions keeps valid values", () => {
     trimReasoning: "last-resort",
     maxRecentToolResultTokens: 50_000,
     maxToolInputTokens: 2_000,
+    smallResultLastResort: true,
     truncateToolResults: false,
     deduplicate: false,
     dedupeTools: ["read", "glob"],
@@ -98,6 +100,7 @@ test("parseOptions falls back field by field on invalid values", () => {
     trimReasoning: "always",
     maxRecentToolResultTokens: -1,
     maxToolInputTokens: -1,
+    smallResultLastResort: "yes",
     truncateToolResults: 1,
     deduplicate: "no",
     dedupeTools: "read",
@@ -132,6 +135,7 @@ test("parseOptions falls back field by field on invalid values", () => {
   assert.equal(parsed.trimReasoning, DEFAULT_OPTIONS.trimReasoning)
   assert.equal(parsed.maxRecentToolResultTokens, DEFAULT_OPTIONS.maxRecentToolResultTokens)
   assert.equal(parsed.maxToolInputTokens, DEFAULT_OPTIONS.maxToolInputTokens)
+  assert.equal(parsed.smallResultLastResort, DEFAULT_OPTIONS.smallResultLastResort)
   assert.equal(parsed.truncateToolResults, DEFAULT_OPTIONS.truncateToolResults)
   assert.equal(parsed.deduplicate, DEFAULT_OPTIONS.deduplicate)
   assert.deepEqual(parsed.dedupeTools, DEFAULT_OPTIONS.dedupeTools)

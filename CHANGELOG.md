@@ -4,6 +4,60 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.13 - 2026-12-21
+
+- **Sub-threshold old results kept a saturated session over budget.** In the
+  2026-12-21 Magento container window (627 records, 601 requests: 170 on
+  0.2.11, all fitting, max 199,606; 431 on 0.2.12; 10 warnings), session
+  `ses_d7cea090bffeEK0b4cQ7mUrB3G` crossed the 200k soft ceiling at 04:05:59Z
+  (200,238) and stayed over for 271 consecutive requests (2,233 s at
+  shutdown), climbing to 304,617 estimated (excess 104,617; 2,271 messages,
+  1,484 tool results, 1,091 ledger entries). At the final request the
+  residual was tool-call inputs 83,228, placeholders 63,874, structural
+  envelope 87,220 (`otherPayload` 0), old tool results 32,634, reasoning
+  14,638, plus 13,752 fixed system/tools. Of the 1,091 committed stubs, 357
+  remaining old non-protected results at or below `minToolResultTokens` (200)
+  still held 30,693 tokens (86 average, about 18.6k above their header-only
+  stubs); 36 protected results held only 757. The normal sweep, old-stub
+  compaction, reasoning trim, input cap, and recent cap all leave those
+  sub-threshold results alone, and because their results are uncommitted
+  `maxToolInputTokens` cannot collapse their calls either. New opt-in
+  `smallResultLastResort` (default `false`, so `minToolResultTokens` still
+  guards small outputs ordinarily) runs last-resort after the normal sweep,
+  old-stub compaction, and reasoning trim while the request is still over:
+  it replaces every eligible old result at or below `minToolResultTokens` with
+  a header-only stub when strictly smaller, takes the whole old prefix in one
+  pass for the cache frontier, skips protected results and the recent tail,
+  and commits to the ledger so `maxToolInputTokens` can cap those calls'
+  inputs in the same request. On the final request this reclaims about 18.6k
+  estimated tokens; the remaining floor (envelope + placeholders + fixed
+  cost) is still above 160k, so compaction remains the only full remedy once
+  a session reaches ~2,000 messages.
+- **Over-budget episode lines omitted `inputsTrimmed`.** Periodic over-budget
+  lines repeated `truncated`, `deduplicated`, `reasoningTrimmed`,
+  `recentCapped`, `reshrunk`, and `reapplied` but never `inputsTrimmed`,
+  which per-request lines have logged since 0.2.9. They now carry both
+  `inputsTrimmed` and `smallResultsTrimmed`; the per-request category
+  `tightened old tool results` also covers the small-result sweep.
+- **0.2.12 retrieval and cache validated.** All 431 0.2.12 requests logged
+  shadow retrieval with 18 unique active paths and zero
+  credential/hostname/method/git-ref/line-suffix/framework entries
+  (`Next.js` entries dropped from 25 in the 0.2.11 portion to 0); all 18
+  unique active paths were real project paths or directories.
+  Provider accounting over 429 matched 0.2.12 requests gave a weighted
+  estimate/actual ratio of 0.950 (0.945 for `...4cQ7mUrB3G`, 1.017 for the
+  other session), 328 actual prompts over 200k (max 321,143), 95.6% cached
+  prompt tokens for `...4cQ7mUrB3G`, and 96.1% cache hit during the
+  over-budget tail (9.3k-11.8k uncached per request). The single ratio stays
+  the documented tuning knob (`charsPerToken` ~3.4-3.6 or a lower
+  `softCeiling`). Near the ceiling the input cap skipped three requests when
+  truncation alone fit (`inputsTrimmed` 59->0->59) and resumed without a
+  clear cache break (92.7% on the uncapped request).
+- **Validation.** 164 tests on Node 24.23.0, typecheck clean; four new budget
+  tests cover the opt-in default, whole-prefix stubbing and ledger re-apply,
+  skipping growing/protected/recent stubs, and same-pass input capping; option
+  parsing tests cover the new boolean.
+
 ## 0.2.12 - 2026-12-18
 
 - **Stale paths crowded the current prompt's file out of the query.**

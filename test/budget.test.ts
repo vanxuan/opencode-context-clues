@@ -1494,3 +1494,127 @@ test("does not cap tool-call inputs when the request fits", () => {
   assert.equal((call.content as { input: { command: string } }[])[0]!.input.command, big(4_000))
 })
 
+test("leaves sub-threshold old results alone unless smallResultLastResort is enabled", () => {
+  const text = "s".repeat(600)
+  const messages = [
+    callMessage("call_1", "shell", { command: "ls" }),
+    toolMessage("call_1", "shell", text),
+    textMessage("now"),
+  ]
+  const before = estimateMessages(messages)
+  const outcome = fitContext({
+    messages,
+    availableTokens: before - 40,
+    keepRecentMessages: 1,
+    minToolResultTokens: 200,
+    charsPerToken: 4,
+    truncateToolResults: true,
+  })
+
+  assert.equal(outcome.truncated, 0)
+  assert.equal(outcome.smallResultsTrimmed, 0)
+  assert.equal(partOf(messages[1]!).result.value, text)
+})
+
+test("stubs sub-threshold old results as a last resort and commits the stub", () => {
+  const text = "s".repeat(600)
+  const makeMessages = () => [
+    callMessage("call_1", "shell", { command: "ls" }),
+    toolMessage("call_1", "shell", text),
+    textMessage("now"),
+  ]
+  const messages = makeMessages()
+  const before = estimateMessages(messages)
+  const ledger = new Map<string, LedgerRewrite>()
+  const outcome = fitContext({
+    messages,
+    availableTokens: before - 40,
+    keepRecentMessages: 1,
+    minToolResultTokens: 200,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    smallResultLastResort: true,
+    ledger,
+  })
+
+  assert.equal(outcome.smallResultsTrimmed, 1)
+  assert.equal(outcome.truncated, 0)
+  assert.ok(outcome.afterTokens <= before - 40)
+  const value = String(partOf(messages[1]!).result.value)
+  assert.match(value, /^\[context-clues\] Truncated shell output/)
+  assert.equal(value.includes("s".repeat(20)), false)
+  assert.equal(ledger.get("call_1")?.kind, "truncated")
+
+  const repeated = makeMessages()
+  const again = fitContext({
+    messages: repeated,
+    availableTokens: before - 40,
+    keepRecentMessages: 1,
+    minToolResultTokens: 200,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    smallResultLastResort: true,
+    ledger,
+  })
+  assert.equal(again.reapplied, 1)
+  assert.equal(again.smallResultsTrimmed, 0)
+  assert.match(String(partOf(repeated[1]!).result.value), /^\[context-clues\] Truncated shell output/)
+})
+
+test("the small-result sweep skips growing stubs, protected tools, and the recent tail", () => {
+  const tiny = toolMessage("tiny", "shell", "tiny")
+  const text = "s".repeat(600)
+  const protectedResult = toolMessage("protected", "write", text)
+  const recentResult = toolMessage("recent", "shell", text)
+  const messages = [
+    callMessage("tiny", "shell", {}),
+    tiny,
+    callMessage("protected", "write", {}),
+    protectedResult,
+    callMessage("recent", "shell", {}),
+    recentResult,
+    textMessage("now"),
+  ]
+  const outcome = fitContext({
+    messages,
+    availableTokens: 1,
+    keepRecentMessages: 2,
+    minToolResultTokens: 200,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    smallResultLastResort: true,
+    protection: { tools: ["write"], files: [] },
+  })
+
+  assert.equal(outcome.smallResultsTrimmed, 0)
+  assert.equal(partOf(tiny).result.value, "tiny")
+  assert.equal(partOf(protectedResult).result.value, text)
+  assert.equal(partOf(recentResult).result.value, text)
+})
+
+test("the small-result sweep commits results so their call inputs can be capped in the same pass", () => {
+  const command = `echo ${"x".repeat(4_000)}`
+  const call = callMessage("call_1", "shell", { command })
+  const result = toolMessage("call_1", "shell", "r".repeat(600))
+  const ledger = new Map<string, LedgerRewrite>()
+  const outcome = fitContext({
+    messages: [call, result, textMessage("now")],
+    availableTokens: 40,
+    keepRecentMessages: 1,
+    minToolResultTokens: 200,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    smallResultLastResort: true,
+    maxToolInputTokens: 16,
+    ledger,
+  })
+
+  assert.equal(outcome.smallResultsTrimmed, 1)
+  assert.equal(outcome.inputsTrimmed, 1)
+  assert.equal(ledger.has("call_1"), true)
+  const input = (call.content as { input: Record<string, unknown> }[])[0]!.input
+  assert.match(String(input.command), /^\S[\s\S]*\.\.\.[\s\S]*\S$/)
+  assert.ok(String(input.command).length <= 69)
+  assert.equal(outcome.overBudget, true)
+})
+

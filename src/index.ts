@@ -286,6 +286,7 @@ export default Plugin.define({
         let reasoningSkipReasons: ReasoningSkipCounts | undefined
         let recentCapped = 0
         let reshrunk = 0
+        let smallResultsTrimmed = 0
         let inputsTrimmed = 0
         let reapplied = 0
         let ledgerSize = 0
@@ -329,6 +330,7 @@ export default Plugin.define({
             trimReasoning: options.trimReasoning,
             maxRecentToolResultTokens: options.maxRecentToolResultTokens,
             maxToolInputTokens: options.maxToolInputTokens,
+            smallResultLastResort: options.smallResultLastResort,
             charsPerToken: options.charsPerToken,
             truncateToolResults: options.truncateToolResults,
             deduplicate: options.deduplicate,
@@ -372,6 +374,7 @@ export default Plugin.define({
           reasoningSkipReasons = result.reasoningSkipReasons
           recentCapped = result.recentCapped
           reshrunk = result.reshrunk
+          smallResultsTrimmed = result.smallResultsTrimmed
           inputsTrimmed = result.inputsTrimmed
           reapplied = result.reapplied
           ledgerSize = ledger.rewrites.size
@@ -470,6 +473,7 @@ export default Plugin.define({
           ...reasoningTrim,
           recentCapped,
           reshrunk,
+          smallResultsTrimmed,
           inputsTrimmed,
           reapplied,
           ledgerSize,
@@ -483,7 +487,7 @@ export default Plugin.define({
           ...(retrievalShadow ? { retrieval: retrievalShadow } : {}),
         }
 
-        if (truncated > 0 || deduplicated > 0 || reshrunk > 0) logger.info("tightened old tool results", details)
+        if (truncated > 0 || deduplicated > 0 || reshrunk > 0 || smallResultsTrimmed > 0) logger.info("tightened old tool results", details)
         else if (reasoningTrimmed > 0 || recentCapped > 0 || inputsTrimmed > 0) logger.info("tightened context", details)
         else logger.debug("context budget checked", details)
 
@@ -532,6 +536,8 @@ export default Plugin.define({
             ...reasoningTrim,
             recentCapped,
             reshrunk,
+            smallResultsTrimmed,
+            inputsTrimmed,
             reapplied,
             ledgerSize,
             messages: event.messages.length,
@@ -587,6 +593,7 @@ export default Plugin.define({
       trimReasoning: options.trimReasoning,
       maxRecentToolResultTokens: options.maxRecentToolResultTokens,
       maxToolInputTokens: options.maxToolInputTokens,
+      smallResultLastResort: options.smallResultLastResort,
       truncateToolResults: options.truncateToolResults,
       deduplicate: options.deduplicate,
       dedupeTools: options.dedupeTools,
