@@ -24,6 +24,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   softCeilings: Object.freeze({}),
   outputReserve: 16_384,
   safetyTokens: 8_192,
+  softSafetyTokens: 0,
   keepRecentMessages: 8,
   keepRecentTokens: 0,
   minToolResultTokens: 200,
@@ -33,6 +34,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   trimReasoning: "off",
   maxRecentToolResultTokens: 0,
   maxToolInputTokens: 0,
+  stubOldToolInputs: false,
   smallResultLastResort: false,
   truncateToolResults: true,
   deduplicate: true,
@@ -45,7 +47,11 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   retrievalTopK: 4,
   retrievalMinScore: 30,
   retrievalExcludeCurrentPaths: true,
+  retrievalIncludeDependencyPaths: false,
+  retrievalMetaFilter: true,
+  retrievalExtraStopwords: [],
   charsPerToken: 4,
+  denseCharsPerToken: 2.8,
   fallbackContextWindow: 0,
   logLevel: "error",
   logMaxBytes: 10_000_000,
@@ -105,6 +111,13 @@ function decimal(value: unknown, fallback: number, min: number, max: number): nu
     : fallback
 }
 
+/** Dense text ratio: zero disables it, otherwise a bounded positive decimal. */
+function denseRatio(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback
+  if (value === 0) return 0
+  return value >= 1 && value <= 20 ? value : fallback
+}
+
 /** Positive integer values keyed by trimmed name, bounded by entry count. */
 function positiveNumberMap(value: unknown, maxEntries: number): Readonly<Record<string, number>> {
   const result: Record<string, number> = {}
@@ -130,6 +143,31 @@ export function softCeilingFor(
     ?? options.softCeiling
 }
 
+/**
+ * Resolve the effective request ceiling. The hard ceiling keeps the model's
+ * response reserve and estimation safety tokens; the soft ceiling subtracts
+ * its own optional safety margin before the two bounds are compared.
+ */
+export function resolveCeiling(
+  input: number,
+  providerID: string,
+  modelID: string,
+  options: Pick<
+    Options,
+    "softCeiling" | "softCeilings" | "outputReserve" | "safetyTokens" | "softSafetyTokens"
+  >,
+): { hardCeiling: number; selectedSoftCeiling: number; softCeiling: number; ceiling: number } {
+  const hardCeiling = input - options.outputReserve - options.safetyTokens
+  const selectedSoftCeiling = softCeilingFor(options, providerID, modelID)
+  const softCeiling = Math.max(0, selectedSoftCeiling - options.softSafetyTokens)
+  return {
+    hardCeiling,
+    selectedSoftCeiling,
+    softCeiling,
+    ceiling: Math.min(softCeiling, hardCeiling),
+  }
+}
+
 /** Narrow untrusted `ctx.options` into a complete, validated Options object. */
 export function parseOptions(raw: unknown): Options {
   const input = record(raw)
@@ -143,6 +181,7 @@ export function parseOptions(raw: unknown): Options {
     softCeilings: positiveNumberMap(input.softCeilings, 100),
     outputReserve: integer(input.outputReserve, DEFAULT_OPTIONS.outputReserve, 0, 1_000_000),
     safetyTokens: integer(input.safetyTokens, DEFAULT_OPTIONS.safetyTokens, 0, 1_000_000),
+    softSafetyTokens: integer(input.softSafetyTokens, DEFAULT_OPTIONS.softSafetyTokens, 0, 1_000_000),
     keepRecentMessages: integer(input.keepRecentMessages, DEFAULT_OPTIONS.keepRecentMessages, 0, 1_000),
     keepRecentTokens: integer(input.keepRecentTokens, DEFAULT_OPTIONS.keepRecentTokens, 0, 2_000_000),
     minToolResultTokens: integer(input.minToolResultTokens, DEFAULT_OPTIONS.minToolResultTokens, 1, 100_000),
@@ -172,6 +211,7 @@ export function parseOptions(raw: unknown): Options {
       0,
       100_000,
     ),
+    stubOldToolInputs: boolean(input.stubOldToolInputs, DEFAULT_OPTIONS.stubOldToolInputs),
     smallResultLastResort: boolean(
       input.smallResultLastResort,
       DEFAULT_OPTIONS.smallResultLastResort,
@@ -194,7 +234,21 @@ export function parseOptions(raw: unknown): Options {
       input.retrievalExcludeCurrentPaths,
       DEFAULT_OPTIONS.retrievalExcludeCurrentPaths,
     ),
+    retrievalIncludeDependencyPaths: boolean(
+      input.retrievalIncludeDependencyPaths,
+      DEFAULT_OPTIONS.retrievalIncludeDependencyPaths,
+    ),
+    retrievalMetaFilter: boolean(
+      input.retrievalMetaFilter,
+      DEFAULT_OPTIONS.retrievalMetaFilter,
+    ),
+    retrievalExtraStopwords: stringList(
+      input.retrievalExtraStopwords,
+      DEFAULT_OPTIONS.retrievalExtraStopwords,
+      64,
+    ),
     charsPerToken: decimal(input.charsPerToken, DEFAULT_OPTIONS.charsPerToken, 1, 20),
+    denseCharsPerToken: denseRatio(input.denseCharsPerToken, DEFAULT_OPTIONS.denseCharsPerToken),
     fallbackContextWindow: integer(input.fallbackContextWindow, DEFAULT_OPTIONS.fallbackContextWindow, 0, 10_000_000),
     logLevel: enumeration(input.logLevel, LOG_LEVELS, DEFAULT_OPTIONS.logLevel),
     logMaxBytes: integer(input.logMaxBytes, DEFAULT_OPTIONS.logMaxBytes, 0, 100_000_000),

@@ -48,6 +48,16 @@ export interface FitContextInput {
    */
   readonly smallResultLastResort?: boolean
   readonly charsPerToken: number
+  /**
+   * Lower ratio for dense strings (JSON, minified source maps, code-like
+   * output). Zero or omitted disables density detection.
+   */
+  readonly denseCharsPerToken?: number
+  /**
+   * When enabled, fully stub old tool-call inputs whose results are already
+   * committed in the ledger when the request is still over budget.
+   */
+  readonly stubOldToolInputs?: boolean
   readonly truncateToolResults: boolean
   /** Tool-call index for argument-aware protection and deduplication. */
   readonly toolCalls?: ReadonlyMap<string, ToolCallInfo>
@@ -104,6 +114,8 @@ export interface FitContextResult {
   readonly smallResultsTrimmed: number
   /** Old tool-call inputs whose long string values were capped on this request. */
   readonly inputsTrimmed: number
+  /** Old ledger-backed tool-call inputs fully stubbed on this request. */
+  readonly inputsStubbed: number
   /** Rewrites restored from the ledger on this request. */
   readonly reapplied: number
   /** Index where the protected tail starts; messages before it were eligible. */
@@ -126,6 +138,34 @@ export interface BudgetBreakdown {
   /** Tool results already replaced by a committed rewrite. */
   readonly placeholders: number
   readonly other: number
+}
+
+export type BudgetBucket = keyof BudgetBreakdown
+
+const RESIDUAL_BUCKET_ORDER: readonly BudgetBucket[] = [
+  "oldToolResults",
+  "recentToolResults",
+  "toolCallInputs",
+  "assistantText",
+  "userText",
+  "reasoning",
+  "placeholders",
+  "other",
+]
+
+/** Name of the largest positive residual bucket, or undefined for an empty breakdown. */
+export function dominantResidualBucket(residual: BudgetBreakdown | undefined): BudgetBucket | undefined {
+  if (!residual) return undefined
+  let dominant: BudgetBucket | undefined
+  let largest = 0
+  for (const key of RESIDUAL_BUCKET_ORDER) {
+    const value = residual[key]
+    if (value > largest) {
+      largest = value
+      dominant = key
+    }
+  }
+  return dominant
 }
 
 /**
@@ -255,12 +295,47 @@ function metadataHasText(value: unknown, depth = 0): boolean {
  * base64 URI length; opaque reasoning metadata is skipped for the same reason.
  * Cycles are ignored.
  */
-export function estimateTokens(value: unknown, charsPerToken = 4): number {
+const DENSE_STRING_MIN_LENGTH = 200
+const DENSE_SAMPLE_CHARS = 4_096
+const DENSE_PUNCTUATION = /[{}[\]":,;=<>\\/|+_()#$%^&*~`]/g
+const DENSE_DIGIT = /[0-9]/g
+
+function isDenseString(text: string): boolean {
+  if (text.length < DENSE_STRING_MIN_LENGTH) return false
+  const sample = text.length > DENSE_SAMPLE_CHARS * 2
+    ? text.slice(0, DENSE_SAMPLE_CHARS) + text.slice(-DENSE_SAMPLE_CHARS)
+    : text
+  let whitespace = 0
+  for (let index = 0; index < sample.length; index += 1) {
+    const code = sample.charCodeAt(index)
+    if (code === 32 || code === 9 || code === 10 || code === 13) whitespace += 1
+  }
+  const punctuation = sample.match(DENSE_PUNCTUATION)?.length ?? 0
+  const digits = sample.match(DENSE_DIGIT)?.length ?? 0
+  const symbolRatio = (punctuation + digits) / sample.length
+  const whitespaceRatio = whitespace / sample.length
+  return symbolRatio >= 0.16 || (whitespaceRatio <= 0.05 && symbolRatio >= 0.05)
+}
+
+function stringTokens(text: string, ratio: number, denseRatio: number): number {
+  if (denseRatio > 0 && denseRatio < ratio && isDenseString(text)) {
+    return Math.ceil(text.length / denseRatio)
+  }
+  return Math.ceil(text.length / ratio)
+}
+
+export function estimateTokens(
+  value: unknown,
+  charsPerToken = 4,
+  denseCharsPerToken = 0,
+): number {
   const ratio = charsPerToken > 0 ? charsPerToken : 4
+  const denseRatio =
+    denseCharsPerToken > 0 && denseCharsPerToken < ratio ? denseCharsPerToken : 0
   const seen = new WeakSet<object>()
 
   const walk = (current: unknown, depth: number, inMetadata = false): number => {
-    if (typeof current === "string") return Math.ceil(current.length / ratio)
+    if (typeof current === "string") return stringTokens(current, ratio, denseRatio)
     if (current === null || current === undefined) return 0
     if (typeof current === "number" || typeof current === "boolean" || typeof current === "bigint") {
       return 1
@@ -304,16 +379,32 @@ export function estimateTokens(value: unknown, charsPerToken = 4): number {
   return walk(value, 0)
 }
 
-export function estimateSystem(system: readonly unknown[], charsPerToken = 4): number {
-  return estimateTokens(system, charsPerToken)
+export function estimateSystem(
+  system: readonly unknown[],
+  charsPerToken = 4,
+  denseCharsPerToken = 0,
+): number {
+  return estimateTokens(system, charsPerToken, denseCharsPerToken)
 }
 
-export function estimateTools(tools: Record<string, unknown>, charsPerToken = 4): number {
-  return estimateTokens(tools, charsPerToken)
+export function estimateTools(
+  tools: Record<string, unknown>,
+  charsPerToken = 4,
+  denseCharsPerToken = 0,
+): number {
+  return estimateTokens(tools, charsPerToken, denseCharsPerToken)
 }
 
-export function estimateMessages(messages: readonly RequestMessage[], charsPerToken = 4): number {
-  return messages.reduce((total, message) => total + 8 + estimateTokens(message.content, charsPerToken), 0)
+export function estimateMessages(
+  messages: readonly RequestMessage[],
+  charsPerToken = 4,
+  denseCharsPerToken = 0,
+): number {
+  return messages.reduce(
+    (total, message) =>
+      total + 8 + estimateTokens(message.content, charsPerToken, denseCharsPerToken),
+    0,
+  )
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -338,6 +429,7 @@ export function protectedFromIndex(
   keepRecentMessages: number,
   keepRecentTokens = 0,
   charsPerToken = 4,
+  denseCharsPerToken = 0,
 ): number {
   const countLimit = Math.max(0, Math.floor(keepRecentMessages))
 
@@ -348,12 +440,12 @@ export function protectedFromIndex(
 
   let index = messages.length - 1
   let count = 1
-  let tokens = 8 + estimateTokens(messages[index]?.content, charsPerToken)
+  let tokens = 8 + estimateTokens(messages[index]?.content, charsPerToken, denseCharsPerToken)
 
   while (index > 0 && count < countLimit) {
     const next = messages[index - 1]
     if (!next) break
-    const nextTokens = 8 + estimateTokens(next.content, charsPerToken)
+    const nextTokens = 8 + estimateTokens(next.content, charsPerToken, denseCharsPerToken)
     if (tokens + nextTokens > keepRecentTokens) break
     index -= 1
     count += 1
@@ -373,6 +465,7 @@ export function breakdown(
   protectedFrom: number,
   charsPerToken = 4,
   rewritten?: RewrittenIds,
+  denseCharsPerToken = 0,
 ): BudgetBreakdown {
   let oldToolResults = 0
   let recentToolResults = 0
@@ -391,7 +484,7 @@ export function breakdown(
       // User and assistant turns are plain strings in the OpenCode request
       // shape. They are text payload, not structural overhead; treating them as
       // `other` hid most of the user's prompt in the residual breakdown.
-      const tokens = estimateTokens(content, charsPerToken)
+      const tokens = estimateTokens(content, charsPerToken, denseCharsPerToken)
       if (typeof content === "string") {
         if (message.role === "user") userText += tokens
         else if (message.role === "assistant") assistantText += tokens
@@ -408,14 +501,14 @@ export function breakdown(
     other += 2
 
     for (const part of content) {
-      const total = estimateTokens(part, charsPerToken)
+      const total = estimateTokens(part, charsPerToken, denseCharsPerToken)
       if (!isRecord(part)) {
         other += total
         continue
       }
 
       if (part.type === "tool-result") {
-        const payload = estimateTokens(part.result, charsPerToken)
+        const payload = estimateTokens(part.result, charsPerToken, denseCharsPerToken)
         const id = part.id
         if (typeof id === "string" && rewritten?.has(id)) placeholders += payload
         else if (index >= protectedFrom) recentToolResults += payload
@@ -425,14 +518,14 @@ export function breakdown(
       }
 
       if (part.type === "tool-call") {
-        const payload = estimateTokens(part.input, charsPerToken)
+        const payload = estimateTokens(part.input, charsPerToken, denseCharsPerToken)
         toolCallInputs += payload
         other += total - payload
         continue
       }
 
       if (part.type === "text") {
-        const payload = estimateTokens(part.text, charsPerToken)
+        const payload = estimateTokens(part.text, charsPerToken, denseCharsPerToken)
         if (message.role === "user") userText += payload
         else assistantText += payload
         other += total - payload
@@ -440,7 +533,7 @@ export function breakdown(
       }
 
       if (part.type === "reasoning" || part.type === "thinking" || part.type === "redacted-reasoning") {
-        const payload = estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken)
+        const payload = estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken, denseCharsPerToken)
         reasoning += payload
         other += total - payload
         continue
@@ -517,6 +610,7 @@ export function diagnose(
   protection: ProtectionRules | undefined,
   rewritten: RewrittenIds | undefined,
   limit = 5,
+  denseCharsPerToken = 0,
 ): BudgetDiagnostics {
   const candidates: ResultDiagnostic[] = []
   const others = new Map<string, { count: number; tokens: number }>()
@@ -528,18 +622,18 @@ export function diagnose(
   const addOther = (type: string, part: unknown): void => {
     const entry = others.get(type) ?? { count: 0, tokens: 0 }
     entry.count += 1
-    entry.tokens += estimateTokens(part, charsPerToken)
+    entry.tokens += estimateTokens(part, charsPerToken, denseCharsPerToken)
     others.set(type, entry)
   }
 
   /** Payload inside a known part; `undefined` means the whole part is other. */
   const payloadFor = (part: unknown): number | undefined => {
     if (!isRecord(part)) return undefined
-    if (part.type === "tool-result") return estimateTokens(part.result, charsPerToken)
-    if (part.type === "tool-call") return estimateTokens(part.input, charsPerToken)
-    if (part.type === "text") return estimateTokens(part.text, charsPerToken)
+    if (part.type === "tool-result") return estimateTokens(part.result, charsPerToken, denseCharsPerToken)
+    if (part.type === "tool-call") return estimateTokens(part.input, charsPerToken, denseCharsPerToken)
+    if (part.type === "text") return estimateTokens(part.text, charsPerToken, denseCharsPerToken)
     if (part.type === "reasoning" || part.type === "thinking" || part.type === "redacted-reasoning") {
-      return estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken)
+      return estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken, denseCharsPerToken)
     }
     return undefined
   }
@@ -548,13 +642,13 @@ export function diagnose(
     envelope += 8
     const content = message.content
     if (!Array.isArray(content)) {
-      if (typeof content !== "string") envelope += estimateTokens(content, charsPerToken)
+      if (typeof content !== "string") envelope += estimateTokens(content, charsPerToken, denseCharsPerToken)
       return
     }
     envelope += 2
 
     for (const part of partsOf(content)) {
-      const total = estimateTokens(part, charsPerToken)
+      const total = estimateTokens(part, charsPerToken, denseCharsPerToken)
       const payload = payloadFor(part)
       if (payload !== undefined) envelope += Math.max(0, total - payload)
 
@@ -590,7 +684,7 @@ export function diagnose(
       candidates.push({
         name: part.name,
         id: part.id,
-        tokens: estimateTokens(part.result, charsPerToken),
+        tokens: estimateTokens(part.result, charsPerToken, denseCharsPerToken),
         recent,
         rewritten: isRewritten,
         protected: isProtected,
@@ -665,8 +759,9 @@ export function rotDiagnostics(
   toolCalls: ReadonlyMap<string, ToolCallInfo>,
   rewritten: RewrittenIds | undefined,
   dedupeTools: readonly string[] = [],
+  denseCharsPerToken = 0,
 ): RotDiagnostic {
-  const total = estimateMessages(messages, charsPerToken)
+  const total = estimateMessages(messages, charsPerToken, denseCharsPerToken)
   const last2Start = Math.max(0, messages.length - 2)
   const last8Start = Math.max(0, messages.length - 8)
 
@@ -681,7 +776,7 @@ export function rotDiagnostics(
   const reads = new Map<string, { text: string; tokens: number }[]>()
 
   messages.forEach((message, index) => {
-    const messageTokens = 8 + estimateTokens(message.content, charsPerToken)
+    const messageTokens = 8 + estimateTokens(message.content, charsPerToken, denseCharsPerToken)
     if (index >= last2Start) last2 += messageTokens
     else if (index >= last8Start) last8 += messageTokens
     else older += messageTokens
@@ -690,13 +785,13 @@ export function rotDiagnostics(
       if (!isRecord(part)) continue
 
       if (part.type === "reasoning" || part.type === "thinking" || part.type === "redacted-reasoning") {
-        reasoning += estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken)
+        reasoning += estimateTokens(part.text ?? part.reasoning ?? part.data, charsPerToken, denseCharsPerToken)
         continue
       }
 
       if (!isToolResultPart(part)) continue
 
-      const tokens = estimateTokens(part.result, charsPerToken)
+      const tokens = estimateTokens(part.result, charsPerToken, denseCharsPerToken)
       if (rewritten?.has(part.id)) {
         placeholders += tokens
         continue
@@ -1040,15 +1135,15 @@ function trimOldReasoning(
       )
       if (fields.length === 0) continue
 
-      const before = estimateTokens(part, input.charsPerToken)
+      const before = estimateTokens(part, input.charsPerToken, input.denseCharsPerToken)
       const tokens = Math.max(
-        ...fields.map((field) => estimateTokens(part[field], input.charsPerToken)),
+        ...fields.map((field) => estimateTokens(part[field], input.charsPerToken, input.denseCharsPerToken)),
       )
       const marker = `[context-clues] Earlier reasoning omitted (~${tokens} tokens).`
       const original = fields.map((field) => [field, part[field]] as const)
       for (const field of fields) part[field] = marker
 
-      const after = estimateTokens(part, input.charsPerToken)
+      const after = estimateTokens(part, input.charsPerToken, input.denseCharsPerToken)
       if (after >= before) {
         for (const [field, value] of original) part[field] = value
         noGain += 1
@@ -1097,7 +1192,7 @@ function capRecentResults(
       if (input.ledger?.has(part.id)) continue
       if (isProtected(part, input)) continue
 
-      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
       if (oldTokens <= floor) continue
 
       // Leave a small margin for envelope estimation and never exceed the cap.
@@ -1106,7 +1201,7 @@ function capRecentResults(
 
       const text = cappedPlaceholder(part, oldTokens, target, input)
       const replacement = replacementResult(part.result, text)
-      const newTokens = estimateTokens(replacement, input.charsPerToken)
+      const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
       if (newTokens >= oldTokens) continue
 
       notifyRewrite(input, part, textOf(part.result.value), "truncated")
@@ -1197,7 +1292,7 @@ function collapseDuplicates(
       const signature = `${part.name}::${stableSignature(call.input)}`
       const candidate: DuplicateCandidate = {
         part,
-        tokens: estimateTokens(part.result, input.charsPerToken),
+        tokens: estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken),
       }
 
       const subgroups = groups.get(signature)
@@ -1222,7 +1317,7 @@ function collapseDuplicates(
       for (const candidate of group.members.slice(1)) {
         const text = duplicatePlaceholder(candidate.part, candidate.tokens)
         const replacement = replacementResult(candidate.part.result, text)
-        const newTokens = estimateTokens(replacement, input.charsPerToken)
+        const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
         if (newTokens >= candidate.tokens) continue
 
         notifyRewrite(input, candidate.part, group.text, "duplicate")
@@ -1254,9 +1349,9 @@ function applyLedger(
       const rewrite = ledger.get(part.id)
       if (!rewrite) continue
 
-      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
       part.result = replacementResult(part.result, rewrite.text)
-      const newTokens = estimateTokens(part.result, input.charsPerToken)
+      const newTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
       applied += 1
       saved += oldTokens - newTokens
     }
@@ -1302,14 +1397,14 @@ function shrinkCommittedResults(
       if (!rewrite || rewrite.kind !== "truncated") continue
       if (isProtected(part, input)) continue
 
-      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
       // Leave already-small stubs alone; this pass is only for old caps that
       // were sized to cover a deficit in the protected tail.
       if (oldTokens <= target * 2) continue
 
       const text = placeholderFor(part, oldTokens, input, false)
       const replacement = replacementResult(part.result, text)
-      const newTokens = estimateTokens(replacement, input.charsPerToken)
+      const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
       if (newTokens >= oldTokens) continue
 
       part.result = replacement
@@ -1356,12 +1451,12 @@ function trimSmallResults(
       if (input.ledger?.has(part.id)) continue
       if (isProtected(part, input)) continue
 
-      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
       if (oldTokens > input.minToolResultTokens) continue
 
       const text = placeholderFor(part, oldTokens, input, false)
       const replacement = replacementResult(part.result, text)
-      const newTokens = estimateTokens(replacement, input.charsPerToken)
+      const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
       if (newTokens >= oldTokens) continue
 
       notifyRewrite(input, part, textOf(part.result.value), "truncated")
@@ -1393,6 +1488,57 @@ function trimSmallResults(
  * fields, and the head and tail of a long value are preserved, so the provider
  * still receives a structurally valid input.
  */
+/**
+ * Replace a tool-call input with a compact, schema-shaped marker while keeping
+ * its top-level keys. Returns true when at least one value changed.
+ */
+function stubToolInput(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  let changed = 0
+  for (const [key, item] of Object.entries(value)) {
+    if (item === null || item === undefined || typeof item === "boolean" || typeof item === "number") {
+      continue
+    }
+    const marker = typeof item === "string" ? "..." : null
+    if (typeof item === "string" && item === "...") continue
+    if (item === null) continue
+    value[key] = marker
+    changed += 1
+  }
+  return changed > 0
+}
+
+function stubOldToolInputs(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  input: FitContextInput,
+): { count: number; saved: number } {
+  const ledger = input.ledger
+  if (input.stubOldToolInputs !== true || !ledger || ledger.size === 0) return { count: 0, saved: 0 }
+  let count = 0
+  let saved = 0
+
+  for (let index = 0; index < protectedFrom; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+    for (const part of partsOf(message.content)) {
+      if (!isRecord(part) || part.type !== "tool-call") continue
+      const id = typeof part.id === "string" ? part.id : undefined
+      if (!id || !ledger.has(id)) continue
+      if (isToolCallProtected(typeof part.name === "string" ? part.name : "", part.input, input.protection, typeof part.namespace === "string" ? part.namespace : undefined)) continue
+
+      const before = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
+      if (before <= 8) continue
+      if (!stubToolInput(part.input)) continue
+      const after = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
+      if (after >= before) continue
+      count += 1
+      saved += before - after
+    }
+  }
+  return { count, saved }
+}
+
 function capToolCallInputs(
   messages: readonly RequestMessage[],
   protectedFrom: number,
@@ -1415,11 +1561,11 @@ function capToolCallInputs(
       const id = typeof part.id === "string" ? part.id : undefined
       if (!id || !ledger.has(id)) continue
 
-      const before = estimateTokens(part.input, input.charsPerToken)
+      const before = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
       if (before <= cap) continue
       if (capInputStrings(part.input, maxChars) === 0) continue
 
-      const after = estimateTokens(part.input, input.charsPerToken)
+      const after = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
       if (after >= before) continue
       count += 1
       saved += before - after
@@ -1492,10 +1638,10 @@ function remainingOldResultSavings(
       if (!isToolResultPart(part)) continue
       if (input.ledger?.has(part.id)) continue
       if (isProtected(part, input)) continue
-      const oldTokens = estimateTokens(part.result, input.charsPerToken)
+      const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
       if (oldTokens <= input.minToolResultTokens) continue
       const text = placeholderFor(part, oldTokens, input)
-      const newTokens = estimateTokens(replacementResult(part.result, text), input.charsPerToken)
+      const newTokens = estimateTokens(replacementResult(part.result, text), input.charsPerToken, input.denseCharsPerToken)
       if (newTokens >= oldTokens) continue
       saved += oldTokens - newTokens
     }
@@ -1512,12 +1658,17 @@ function remainingOldResultSavings(
  */
 export function fitContext(input: FitContextInput): FitContextResult {
   const messages = input.messages
-  const beforeTokens = estimateMessages(messages, input.charsPerToken)
+  const beforeTokens = estimateMessages(
+    messages,
+    input.charsPerToken,
+    input.denseCharsPerToken,
+  )
   const protectedFrom = protectedFromIndex(
     messages,
     input.keepRecentMessages,
     input.keepRecentTokens ?? 0,
     input.charsPerToken,
+    input.denseCharsPerToken,
   )
   const headroomRatio = Math.max(0, input.truncateHeadroomRatio ?? TRUNCATE_HEADROOM_RATIO)
   const headroomMax = Math.max(0, input.truncateHeadroomTokens ?? TRUNCATE_HEADROOM_MAX)
@@ -1538,6 +1689,7 @@ export function fitContext(input: FitContextInput): FitContextResult {
   let reshrunk = 0
   let smallResultsTrimmed = 0
   let inputsTrimmed = 0
+  let inputsStubbed = 0
   let reapplied = 0
 
   if (input.truncateToolResults) {
@@ -1579,12 +1731,12 @@ export function fitContext(input: FitContextInput): FitContextResult {
             if (input.ledger?.has(part.id)) continue
             if (isProtected(part, input)) continue
 
-            const oldTokens = estimateTokens(part.result, input.charsPerToken)
+            const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
             if (oldTokens <= input.minToolResultTokens) continue
 
             const text = placeholderFor(part, oldTokens, input)
             const replacement = replacementResult(part.result, text)
-            const newTokens = estimateTokens(replacement, input.charsPerToken)
+            const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
             if (newTokens >= oldTokens) continue
 
             notifyRewrite(input, part, textOf(part.result.value), "truncated")
@@ -1623,6 +1775,12 @@ export function fitContext(input: FitContextInput): FitContextResult {
           currentTokens -= capped.saved
         }
 
+        if (input.stubOldToolInputs === true && currentTokens > input.availableTokens) {
+          const stubbed = stubOldToolInputs(messages, protectedFrom, input)
+          inputsStubbed = stubbed.count
+          currentTokens -= stubbed.saved
+        }
+
         if (currentTokens > input.availableTokens) {
           const capped = capRecentResults(messages, protectedFrom, input, currentTokens)
           recentCapped = capped.count
@@ -1647,6 +1805,7 @@ export function fitContext(input: FitContextInput): FitContextResult {
     reshrunk,
     smallResultsTrimmed,
     inputsTrimmed,
+    inputsStubbed,
     reapplied,
     protectedFrom,
     overBudget: currentTokens > input.availableTokens,

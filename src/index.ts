@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises"
 import {
   breakdown,
   diagnose,
+  dominantResidualBucket,
   estimateMessages,
   estimateSystem,
   estimateTools,
@@ -17,7 +18,7 @@ import {
 import { compositeLogger, consoleLogger, fileLogger, withContext } from "./logger.js"
 import type { SessionLedger } from "./ledger.js"
 import { createLedgerStore, hydrateLedger } from "./ledger-store.js"
-import { parseOptions, softCeilingFor } from "./options.js"
+import { parseOptions, resolveCeiling } from "./options.js"
 import { isLongEpisode, trackOverBudget, type OverEpisode } from "./episodes.js"
 import { getFilePaths, indexToolCalls } from "./protect.js"
 import {
@@ -43,6 +44,7 @@ import type {
 export {
   breakdown,
   diagnose,
+  dominantResidualBucket,
   estimateMessages,
   estimateSystem,
   estimateTokens,
@@ -51,6 +53,7 @@ export {
   protectedFromIndex,
   rotDiagnostics,
   type BudgetBreakdown,
+  type BudgetBucket,
   type BudgetDiagnostics,
   type ResultDiagnostic,
   type ReasoningSkipCounts,
@@ -102,7 +105,7 @@ export {
   serializeRetrieval,
   type RetrievalStore,
 } from "./retrieval-store.js"
-export { DEFAULT_OPTIONS, parseOptions, softCeilingFor } from "./options.js"
+export { DEFAULT_OPTIONS, parseOptions, resolveCeiling, softCeilingFor } from "./options.js"
 export { trackOverBudget, type OverEpisode, type OverEpisodeUpdate } from "./episodes.js"
 export {
   getFilePaths,
@@ -199,8 +202,12 @@ export default Plugin.define({
 
   async setup(rawCtx) {
     const ctx = rawCtx as unknown as PluginContext
+    const version = await pluginVersion()
     const bootstrapOptions = parseOptions(ctx.options)
-    const bootstrapLogger = buildLogger(bootstrapOptions)
+    const bootstrapBase = buildLogger(bootstrapOptions)
+    const bootstrapLogger = version
+      ? withContext(bootstrapBase, { version })
+      : bootstrapBase
     const options = await resolveProjectOptions(
       ctx.options,
       ctx.location.project.canonical,
@@ -209,6 +216,7 @@ export default Plugin.define({
     const setupId = randomUUID().slice(0, 8)
     const startedAt = Date.now()
     const logger = withContext(buildLogger(options), {
+      ...(version ? { version } : {}),
       pid: process.pid,
       workspace: ctx.location.directory,
       projectID: ctx.location.project.id,
@@ -219,7 +227,6 @@ export default Plugin.define({
       return
     }
 
-    const version = await pluginVersion()
     const registrations: Registration[] = []
     const modelLimits = new Map<string, number>()
     const ledgers = new Map<string, SessionLedger>()
@@ -244,9 +251,12 @@ export default Plugin.define({
           return
         }
 
-        const hardCeiling = input - options.outputReserve - options.safetyTokens
-        const selectedSoftCeiling = softCeilingFor(options, event.model.providerID, event.model.id)
-        const ceiling = Math.min(selectedSoftCeiling, hardCeiling)
+        const {
+          hardCeiling,
+          selectedSoftCeiling,
+          softCeiling: effectiveSoftCeiling,
+          ceiling,
+        } = resolveCeiling(input, event.model.providerID, event.model.id, options)
         if (ceiling <= 0) {
           logger.warn("context ceiling is not positive; check output and safety reserves", {
             sessionID: event.sessionID,
@@ -254,12 +264,17 @@ export default Plugin.define({
             softCeiling: selectedSoftCeiling,
             outputReserve: options.outputReserve,
             safetyTokens: options.safetyTokens,
+            softSafetyTokens: options.softSafetyTokens,
           })
           return
         }
 
-        const fixed = estimateSystem(event.system, options.charsPerToken)
-          + estimateTools(event.tools, options.charsPerToken)
+        const fixed = estimateSystem(
+          event.system,
+          options.charsPerToken,
+          options.denseCharsPerToken,
+        )
+          + estimateTools(event.tools, options.charsPerToken, options.denseCharsPerToken)
         const available = ceiling - fixed
         if (available <= 0) {
           logger.warn("fixed system and tool definitions exceed the context ceiling", {
@@ -270,11 +285,15 @@ export default Plugin.define({
           return
         }
 
-        const softAvailable = selectedSoftCeiling - fixed
+        const softAvailable = effectiveSoftCeiling - fixed
         const hardAvailable = hardCeiling - fixed
         const ceilingKind: "soft" | "hard" = hardAvailable <= softAvailable ? "hard" : "soft"
 
-        const beforeTokens = estimateMessages(event.messages, options.charsPerToken)
+        const beforeTokens = estimateMessages(
+          event.messages,
+          options.charsPerToken,
+          options.denseCharsPerToken,
+        )
         let afterTokens = beforeTokens
         let headroomTokens = 0
         let truncated = 0
@@ -288,6 +307,7 @@ export default Plugin.define({
         let reshrunk = 0
         let smallResultsTrimmed = 0
         let inputsTrimmed = 0
+        let inputsStubbed = 0
         let reapplied = 0
         let ledgerSize = 0
         let protectedFrom = 0
@@ -330,8 +350,10 @@ export default Plugin.define({
             trimReasoning: options.trimReasoning,
             maxRecentToolResultTokens: options.maxRecentToolResultTokens,
             maxToolInputTokens: options.maxToolInputTokens,
+            stubOldToolInputs: options.stubOldToolInputs,
             smallResultLastResort: options.smallResultLastResort,
             charsPerToken: options.charsPerToken,
+            denseCharsPerToken: options.denseCharsPerToken,
             truncateToolResults: options.truncateToolResults,
             deduplicate: options.deduplicate,
             dedupeTools: options.dedupeTools,
@@ -376,6 +398,7 @@ export default Plugin.define({
           reshrunk = result.reshrunk
           smallResultsTrimmed = result.smallResultsTrimmed
           inputsTrimmed = result.inputsTrimmed
+          inputsStubbed = result.inputsStubbed
           reapplied = result.reapplied
           ledgerSize = ledger.rewrites.size
           protectedFrom = result.protectedFrom
@@ -385,6 +408,7 @@ export default Plugin.define({
             protectedFrom,
             options.charsPerToken,
             options.truncateToolResults ? ledger.rewrites : undefined,
+            options.denseCharsPerToken,
           )
 
           if (options.logLevel === "debug") {
@@ -395,6 +419,8 @@ export default Plugin.define({
               toolCalls,
               { tools: options.protectedTools, files: options.protectedFilePatterns },
               options.truncateToolResults ? ledger.rewrites : undefined,
+              5,
+              options.denseCharsPerToken,
             )
             rot = rotDiagnostics(
               event.messages,
@@ -402,13 +428,18 @@ export default Plugin.define({
               toolCalls,
               options.truncateToolResults ? ledger.rewrites : undefined,
               options.dedupeTools,
+              options.denseCharsPerToken,
             )
           }
 
           if (retrieval && retrievalDirty) retrievalStore.save(event.sessionID, retrieval)
 
           if (retrieval && options.retrievalMode === "shadow") {
-            const query = buildQuery(event.messages, toolCalls)
+            const query = buildQuery(event.messages, toolCalls, undefined, {
+              includeDependencyPaths: options.retrievalIncludeDependencyPaths,
+              metaFilter: options.retrievalMetaFilter,
+              extraStopwords: options.retrievalExtraStopwords,
+            })
             const index = createIndex(retrieval.chunks)
             const excludePaths = options.retrievalExcludeCurrentPaths
               ? currentToolPaths(event.messages, toolCalls)
@@ -424,7 +455,7 @@ export default Plugin.define({
             retrievalShadow = shadowResult(query, index, hits, excludePaths)
           }
 
-          if (result.truncated > 0 || result.deduplicated > 0 || result.recentCapped > 0 || result.reshrunk > 0) {
+          if (result.truncated > 0 || result.deduplicated > 0 || result.recentCapped > 0 || result.reshrunk > 0 || result.smallResultsTrimmed > 0) {
             ledgerStore.save(event.sessionID, ledger)
           }
 
@@ -452,6 +483,7 @@ export default Plugin.define({
           : {}
 
         const details = {
+          recordType: "request",
           sessionID: event.sessionID,
           providerID: event.model.providerID,
           modelID: event.model.id,
@@ -459,6 +491,7 @@ export default Plugin.define({
           ceiling,
           ceilingKind,
           softCeiling: selectedSoftCeiling,
+          softSafetyTokens: options.softSafetyTokens,
           fixed,
           available,
           beforeTokens,
@@ -475,6 +508,7 @@ export default Plugin.define({
           reshrunk,
           smallResultsTrimmed,
           inputsTrimmed,
+          inputsStubbed,
           reapplied,
           ledgerSize,
           protectedFrom,
@@ -488,7 +522,7 @@ export default Plugin.define({
         }
 
         if (truncated > 0 || deduplicated > 0 || reshrunk > 0 || smallResultsTrimmed > 0) logger.info("tightened old tool results", details)
-        else if (reasoningTrimmed > 0 || recentCapped > 0 || inputsTrimmed > 0) logger.info("tightened context", details)
+        else if (reasoningTrimmed > 0 || recentCapped > 0 || inputsTrimmed > 0 || inputsStubbed > 0) logger.info("tightened context", details)
         else logger.debug("context budget checked", details)
 
         const episode = trackOverBudget(
@@ -501,6 +535,7 @@ export default Plugin.define({
         )
         if (episode?.kind === "recovered") {
           logger.info("context back under the ceiling", {
+            recordType: "recovered",
             sessionID: event.sessionID,
             providerID: event.model.providerID,
             modelID: event.model.id,
@@ -517,6 +552,7 @@ export default Plugin.define({
             ? "context over the hard ceiling; compact at the next task boundary"
             : "context over the soft ceiling; compact at the next task boundary"
           const overDetails = {
+            recordType: "over-budget",
             sessionID: event.sessionID,
             providerID: event.model.providerID,
             modelID: event.model.id,
@@ -524,6 +560,7 @@ export default Plugin.define({
             ceiling,
             ceilingKind,
             softCeiling: selectedSoftCeiling,
+            softSafetyTokens: options.softSafetyTokens,
             fixed,
             available,
             beforeTokens,
@@ -538,6 +575,7 @@ export default Plugin.define({
             reshrunk,
             smallResultsTrimmed,
             inputsTrimmed,
+            inputsStubbed,
             reapplied,
             ledgerSize,
             messages: event.messages.length,
@@ -553,6 +591,9 @@ export default Plugin.define({
               ? { lastOverExcess: episode.lastExcessTokens }
               : {}),
             ...(residual ? { residual } : {}),
+            ...(dominantResidualBucket(residual)
+              ? { dominantBucket: dominantResidualBucket(residual) }
+              : {}),
           }
           if (ceilingKind === "hard" || longEpisode) logger.warn(message, overDetails)
           else logger.info(message, overDetails)
@@ -574,15 +615,16 @@ export default Plugin.define({
     }
 
     logger.info("enabled", {
-      ...(version ? { version } : {}),
       projectID: ctx.location.project.id,
       directory: ctx.location.directory,
       mode: options.mode,
       softCeiling: options.softCeiling,
       softCeilings: options.softCeilings,
       charsPerToken: options.charsPerToken,
+      denseCharsPerToken: options.denseCharsPerToken,
       outputReserve: options.outputReserve,
       safetyTokens: options.safetyTokens,
+      softSafetyTokens: options.softSafetyTokens,
       keepRecentMessages: options.keepRecentMessages,
       keepRecentTokens: options.keepRecentTokens,
       ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
@@ -593,6 +635,7 @@ export default Plugin.define({
       trimReasoning: options.trimReasoning,
       maxRecentToolResultTokens: options.maxRecentToolResultTokens,
       maxToolInputTokens: options.maxToolInputTokens,
+      stubOldToolInputs: options.stubOldToolInputs,
       smallResultLastResort: options.smallResultLastResort,
       truncateToolResults: options.truncateToolResults,
       deduplicate: options.deduplicate,
@@ -605,6 +648,9 @@ export default Plugin.define({
       retrievalMaxChunks: options.retrievalMaxChunks,
       retrievalMaxBytes: options.retrievalMaxBytes,
       retrievalExcludeCurrentPaths: options.retrievalExcludeCurrentPaths,
+      retrievalIncludeDependencyPaths: options.retrievalIncludeDependencyPaths,
+      retrievalMetaFilter: options.retrievalMetaFilter,
+      retrievalExtraStopwords: options.retrievalExtraStopwords,
       logLevel: options.logLevel,
       ...(options.logFile ? { logFile: options.logFile } : {}),
       logMaxBytes: options.logMaxBytes,
@@ -616,6 +662,7 @@ export default Plugin.define({
         const overSeconds = Math.max(0, Math.round((Date.now() - episode.since) / 1000))
         const longEpisode = isLongEpisode(episode.calls, overSeconds)
         logger.warn("context over the ceiling at shutdown", {
+          recordType: "shutdown-over-budget",
           sessionID,
           overCalls: episode.calls,
           overSeconds,
@@ -638,7 +685,6 @@ export default Plugin.define({
         }
       }
       logger.info("disabled", {
-        ...(version ? { version } : {}),
         registrations: registrations.length,
         lifetimeMs: Date.now() - startedAt,
       })

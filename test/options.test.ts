@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { DEFAULT_OPTIONS, parseOptions, softCeilingFor } from "../src/options.js"
+import { DEFAULT_OPTIONS, parseOptions, resolveCeiling, softCeilingFor } from "../src/options.js"
 
 test("parseOptions returns defaults for absent or malformed input", () => {
   assert.deepEqual(parseOptions(undefined), DEFAULT_OPTIONS)
@@ -17,6 +17,7 @@ test("parseOptions keeps valid values", () => {
     softCeilings: { "deepseek-v4.1-flash": 200_000, "opencode-go/kimi-k3": 180_000 },
     outputReserve: 8_000,
     safetyTokens: 4_000,
+    softSafetyTokens: 0,
     keepRecentMessages: 4,
     keepRecentTokens: 45_000,
     minToolResultTokens: 100,
@@ -26,6 +27,7 @@ test("parseOptions keeps valid values", () => {
     trimReasoning: "last-resort",
     maxRecentToolResultTokens: 50_000,
     maxToolInputTokens: 2_000,
+    stubOldToolInputs: false,
     smallResultLastResort: true,
     truncateToolResults: false,
     deduplicate: false,
@@ -38,8 +40,12 @@ test("parseOptions keeps valid values", () => {
     retrievalTopK: 3,
     retrievalMinScore: 2,
     retrievalExcludeCurrentPaths: false,
+    retrievalIncludeDependencyPaths: false,
+    retrievalMetaFilter: true,
+    retrievalExtraStopwords: [],
     maxOutputTokens: 8_192,
     charsPerToken: 3.5,
+    denseCharsPerToken: 2.8,
     fallbackContextWindow: 200_000,
     logLevel: "debug",
     logFile: " /tmp/context-clues.log ",
@@ -53,6 +59,7 @@ test("parseOptions keeps valid values", () => {
     softCeilings: { "deepseek-v4.1-flash": 200_000, "opencode-go/kimi-k3": 180_000 },
     outputReserve: 8_000,
     safetyTokens: 4_000,
+    softSafetyTokens: 0,
     keepRecentMessages: 4,
     keepRecentTokens: 45_000,
     minToolResultTokens: 100,
@@ -62,6 +69,7 @@ test("parseOptions keeps valid values", () => {
     trimReasoning: "last-resort",
     maxRecentToolResultTokens: 50_000,
     maxToolInputTokens: 2_000,
+    stubOldToolInputs: false,
     smallResultLastResort: true,
     truncateToolResults: false,
     deduplicate: false,
@@ -74,8 +82,12 @@ test("parseOptions keeps valid values", () => {
     retrievalTopK: 3,
     retrievalMinScore: 2,
     retrievalExcludeCurrentPaths: false,
+    retrievalIncludeDependencyPaths: false,
+    retrievalMetaFilter: true,
+    retrievalExtraStopwords: [],
     maxOutputTokens: 8_192,
     charsPerToken: 3.5,
+    denseCharsPerToken: 2.8,
     fallbackContextWindow: 200_000,
     logLevel: "debug",
     logFile: "/tmp/context-clues.log",
@@ -216,6 +228,27 @@ test("parseOptions omits empty optional fields", () => {
 test("parseOptions ignores the removed settingsFile option", () => {
   const parsed = parseOptions({ settingsFile: ".opencode/context-clues.json" })
   assert.equal("settingsFile" in parsed, false)
+})
+
+test("resolveCeiling subtracts softSafetyTokens only from the soft bound", () => {
+  const options = {
+    softCeiling: 200_000,
+    softCeilings: {},
+    outputReserve: 16_384,
+    safetyTokens: 8_192,
+    softSafetyTokens: 8_192,
+  }
+  assert.deepEqual(resolveCeiling(1_000_000, "opencode-go", "deepseek", options), {
+    hardCeiling: 975_424,
+    selectedSoftCeiling: 200_000,
+    softCeiling: 191_808,
+    ceiling: 191_808,
+  })
+  assert.equal(resolveCeiling(1_000_000, "opencode-go", "deepseek", { ...options, softSafetyTokens: 0 }).ceiling, 200_000)
+  assert.equal(resolveCeiling(500_000, "opencode-go", "deepseek", options).ceiling, 191_808)
+  assert.equal(resolveCeiling(120_000, "opencode-go", "deepseek", options).ceiling, 95_424)
+  assert.equal(resolveCeiling(50_000, "opencode-go", "deepseek", options).ceiling, 25_424)
+  assert.equal(resolveCeiling(100_000, "opencode-go", "deepseek", { ...options, softSafetyTokens: 500_000 }).ceiling, 0)
 })
 
 test("softCeilingFor prefers the model id, then provider/model, then the global value", () => {

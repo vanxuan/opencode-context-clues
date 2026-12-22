@@ -31,6 +31,11 @@ export interface Options {
   readonly outputReserve: number
   /** Extra room kept free for token-estimation error and provider overhead. */
   readonly safetyTokens: number
+  /**
+   * Extra margin subtracted from the selected soft ceiling before comparing it
+   * with the hard ceiling. Zero disables the soft-ceiling safety margin.
+   */
+  readonly softSafetyTokens: number
   /** Newest messages that are never truncated. */
   readonly keepRecentMessages: number
   /**
@@ -81,6 +86,11 @@ export interface Options {
    */
   readonly maxToolInputTokens: number
   /**
+   * Last-resort pass that replaces old ledger-backed tool-call inputs with
+   * compact markers when a request is still over budget. Disabled by default.
+   */
+  readonly stubOldToolInputs: boolean
+  /**
    * Last-resort sweep of old tool results at or below `minToolResultTokens`.
    * When a request is still over budget after the normal sweep, old-stub
    * compaction, reasoning trim, and tool-input handling, each eligible small
@@ -117,10 +127,22 @@ export interface Options {
    * same file are usually redundant.
    */
   readonly retrievalExcludeCurrentPaths: boolean
+  /** Include dependency/build paths (node_modules, vendor, dist) as retrieval anchors. */
+  readonly retrievalIncludeDependencyPaths: boolean
+  /** Drop low-signal workflow/meta vocabulary from retrieval query terms. */
+  readonly retrievalMetaFilter: boolean
+  /** Extra query-only stopwords, folded like document tokens. */
+  readonly retrievalExtraStopwords: readonly string[]
   /** Optional cap for `event.options.maxTokens`. */
   readonly maxOutputTokens?: number
-  /** Conservative character-to-token ratio. */
+  /** Conservative character-to-token ratio for ordinary prose. */
   readonly charsPerToken: number
+  /**
+   * Lower character-to-token ratio used for strings detected as dense JSON,
+   * minified code, source maps, or punctuation-heavy tool output. Values at or
+   * above `charsPerToken` have no effect; `0` disables density detection.
+   */
+  readonly denseCharsPerToken: number
   /** Used when the model registry has no context limit. Zero disables the hook. */
   readonly fallbackContextWindow: number
   readonly logLevel: LogLevel

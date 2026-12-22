@@ -4,6 +4,36 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.15 - 2026-12-22
+
+- **Estimator undercount on dense tool output.** In the 2026-12-21 Magento
+  0.2.13 window, 89 of 717 requests crossed the 200k ceiling while the
+  estimator peaked at 199,919 (weighted ratio 0.974); two 42k/51k source-map
+  shell results added 23.9k estimated vs 42.7k actual tokens. Added
+  `denseCharsPerToken` (default 2.8, 0 disables): long JSON, source-map,
+  minified-code, and punctuation-heavy strings use the lower ratio while
+  prose stays at `charsPerToken`. Added `softSafetyTokens` (default 0) so a
+  margin can be subtracted from soft ceilings, since `outputReserve` and
+  `safetyTokens` only reduce the hard ceiling.
+- **Structural last-resort inputs.** A long 0.2.14 session held ~100k tokens
+  in capped old tool-call inputs while truncated old results were exhausted.
+  Added `stubOldToolInputs` (default false): on a still-over request, all old
+  ledger-backed tool-call inputs are stubbed to compact markers in one pass,
+  with `inputsStubbed` reported; existing `maxToolInputTokens` capping is
+  unchanged. `smallResultLastResort` now also commits the stubs it creates.
+- **Retrieval hygiene.** `retrievalIncludeDependencyPaths` (default false)
+  drops `node_modules`/`vendor`/`dist` anchors from active paths and reports
+  `window.dependencyPathsExcluded`; `retrievalMetaFilter` (default true) and
+  `retrievalExtraStopwords` filter workflow vocabulary such as `jira`,
+  `dryrun`, `ticket`, `implement`, `plan`, `release` from query terms only;
+  stale task anchors get lower term weight and `window.anchorAge`; the
+  64-term cap tie-breaks by recency instead of alphabetically.
+- **Log metadata.** Every record now inherits `version` from the shared
+  logger context. Request records carry `recordType` (`request`,
+  `over-budget`, `recovered`, `shutdown-over-budget`); over-budget warnings
+  include `residual`, `dominantBucket`, and `inputsStubbed`. New options
+  are echoed in the setup `enabled` record.
+
 ## 0.2.14 - 2026-12-21
 
 - **Host-injected instruction files became the task anchor.** In the

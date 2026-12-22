@@ -124,7 +124,7 @@ test("buildQuery skips tool-result messages when filling the window", () => {
 
   const query = buildQuery(messages, indexToolCalls(messages), 2)
 
-  assert.deepEqual(query.window, { scanned: 4, considered: 1, used: 1, toolOnly: 3, injected: 0 })
+  assert.deepEqual(query.window, { scanned: 4, considered: 1, used: 1, toolOnly: 3, injected: 0, anchorAge: -1, dependencyPathsExcluded: 0 })
   assert.deepEqual(query.paths, ["src/checkout.ts"])
   assert.equal(query.terms.size, 0)
 })
@@ -625,7 +625,7 @@ test("shadowResult reports matched terms before higher-weight absent terms", () 
   const query: RetrievalQuery = {
     terms,
     paths: [],
-    window: { scanned: 0, considered: 0, used: 0, toolOnly: 0, injected: 0 },
+    window: { scanned: 0, considered: 0, used: 0, toolOnly: 0, injected: 0, anchorAge: -1, dependencyPathsExcluded: 0 },
     gated: false,
   }
 
@@ -640,7 +640,7 @@ test("shadowResult reports all active query paths", () => {
   const query: RetrievalQuery = {
     terms: new Map([["checkout", 1]]),
     paths,
-    window: { scanned: 0, considered: 0, used: 0, toolOnly: 0, injected: 0 },
+    window: { scanned: 0, considered: 0, used: 0, toolOnly: 0, injected: 0, anchorAge: -1, dependencyPathsExcluded: 0 },
     gated: false,
   }
   const shadow = shadowResult(query, createIndex([]), [], ["e.ts"])

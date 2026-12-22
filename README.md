@@ -72,7 +72,12 @@ session at the next task boundary.
 `charsPerToken` is a single ratio, while real tokenizers vary by content. Field
 traces at the same setting have run about 10% low on dense code and about 25%
 high on prose- and tool-output-heavy sessions, so treat `softCeiling` as a
-target and size `safetyTokens` for the worst case. The debug line carries
+target and size `safetyTokens` for the worst case. An optional
+`denseCharsPerToken` (default `2.8`, `0` disables) lowers the ratio for long
+JSON, source-map, minified-code, and punctuation-heavy tool output while leaving
+prose at `charsPerToken`. `softSafetyTokens` adds a safety margin to the soft
+ceiling itself; `outputReserve` and `safetyTokens` apply only to the hard
+ceiling. The debug line carries
 `fixed`, `messages`, `systemParts`, and `toolCount` to show which side drifted;
 lower `charsPerToken` for code-heavy projects, raise it when a session is
 trimmed well below the provider's reported prompt.
@@ -116,7 +121,8 @@ to 03:36 (actual prompt 209,175).
 | `softCeiling` | `150000` | Soft token ceiling for the whole request. |
 | `softCeilings` | `{}` | Per-model overrides keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `softCeiling`. |
 | `outputReserve` | `16384` | Tokens reserved for the response. |
-| `safetyTokens` | `8192` | Extra room for estimation error and provider overhead. |
+| `safetyTokens` | `8192` | Extra room for estimation error and provider overhead on the hard ceiling. |
+| `softSafetyTokens` | `0` | Margin subtracted from the selected soft ceiling before comparing with the hard ceiling; `0` preserves the old soft-ceiling value. |
 | `keepRecentMessages` | `8` | Newest messages that are never truncated. |
 | `keepRecentTokens` | `0` | Token cap for the protected tail; `0` disables it. The newest message always stays. |
 | `minToolResultTokens` | `200` | Tool results at or below this estimate are left alone. |
@@ -126,7 +132,8 @@ to 03:36 (actual prompt 209,175).
 | `trimReasoning` | `"off"` | `off` or `last-resort`. The latter replaces every eligible old plain reasoning part in one pass, after tool-result truncation when old results can fit the request, or before it when even rewriting every eligible old result cannot fit it. One pass keeps the trim frontier at the tail and the cached prefix stable. Signed, encrypted, and redacted reasoning is never touched; provider metadata that only names the reasoning field is preserved. |
 | `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; `0` disables the pass. |
 | `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. `0` disables the pass. |
-| `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old-stub compaction, and reasoning trim, replace each old non-protected result at or below `minToolResultTokens` with a header-only stub, skipping results where the stub would not be smaller. Takes the whole old prefix in one pass and commits the stubs, so their call inputs become eligible for `maxToolInputTokens` in the same request. Off by default so `minToolResultTokens` keeps protecting small outputs. |
+| `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old tool results at or below `minToolResultTokens` are replaced header-only and committed, so their call inputs become eligible in the same pass. Off by default so `minToolResultTokens` keeps protecting small outputs. |
+| `stubOldToolInputs` | `false` | Last-resort pass: when still over budget, replace every old ledger-backed tool-call input value with a compact marker in one pass (top-level keys kept); protected calls, the protected tail, and calls without committed results are untouched. |
 | `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, deduplication, small-result last-resort stubbing, and tool-input capping). |
 | `deduplicate` | `true` | Collapse later copies of an identical call to a pointer at the first output. |
 | `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |
@@ -138,8 +145,12 @@ to 03:36 (actual prompt 209,175).
 | `retrievalTopK` | `4` | Hits reported by the shadow query. |
 | `retrievalMinScore` | `30` | BM25 floor for a hit; exact path matches bypass it unless the path belongs to the current tool call. |
 | `retrievalExcludeCurrentPaths` | `true` | Do not apply the exact-path bypass to paths in the current tool call; the current result is already in context. |
+| `retrievalIncludeDependencyPaths` | `false` | When false, paths with `node_modules`, `vendor`, `dist`, `.next`, and similar dependency/build segments are not active retrieval anchors; `true` restores them. |
+| `retrievalMetaFilter` | `true` | Filter workflow/meta query terms (`jira`, `dryrun`, `ticket`, `implement`, `plan`, `release`, `branch`, `commit`, `ensure`, etc.) from retrieval terms only; paths and document tokens are unaffected. |
+| `retrievalExtraStopwords` | `[]` | Extra query-only stopwords folded like document tokens. |
 | `maxOutputTokens` | unset | Optional cap for `event.options.maxTokens`. |
-| `charsPerToken` | `4` | Conservative character-to-token ratio. |
+| `charsPerToken` | `4` | Conservative character-to-token ratio for prose. |
+| `denseCharsPerToken` | `2.8` | Lower ratio for long dense JSON/source-map/minified tool output; `0` disables density detection. |
 | `fallbackContextWindow` | `0` | Used when the model registry has no limit; `0` disables enforcement. |
 | `logLevel` | `"error"` | `silent`, `error`, `info`, or `debug`. `debug` adds a per-request `diagnostics` block. |
 | `logFile` | unset | Optional JSON-lines log file. |

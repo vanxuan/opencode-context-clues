@@ -46,6 +46,30 @@ const CONTINUATION = new Set([
   "thanks", "thank", "sounds", "great", "keep", "going", "ahead", "resume", "next",
 ])
 
+/** Workflow vocabulary that appears in prompts but rarely discriminates code. */
+const META_QUERY_STOPWORDS = new Set([
+  "jira", "dryrun", "ticket", "implement", "plan", "plans", "release", "branch",
+  "commit", "push", "confirmed", "based", "ensure", "save", "local", "opencode",
+])
+
+/** Dependency and build output directories whose paths are not project anchors. */
+const DEPENDENCY_SEGMENTS = new Set([
+  "node_modules", "vendor", "dist", "coverage", "__pycache__", ".next", ".nuxt",
+  ".venv", "venv", ".cache", ".turbo",
+])
+
+function isDependencyPath(path: string): boolean {
+  return path.toLowerCase().split(/[\\/]+/).some((segment) => DEPENDENCY_SEGMENTS.has(segment))
+}
+
+function metaStopwordSet(extraStopwords: readonly string[] = []): Set<string> {
+  const result = new Set(META_QUERY_STOPWORDS)
+  for (const word of extraStopwords) {
+    for (const token of tokenize(word)) result.add(token)
+  }
+  return result
+}
+
 const MIN_SUBSTANTIVE_TERMS = 2
 const MAX_TERM_WEIGHT = 6
 
@@ -187,6 +211,16 @@ export interface RetrievalQueryWindow {
   readonly toolOnly: number
   /** Host-injected user-role messages skipped as anchors and term sources. */
   readonly injected: number
+  /** Messages between the anchor and the newest contributing message, 0 if recent, -1 if none. */
+  readonly anchorAge: number
+  /** Dependency/build paths removed from the anchor candidates. */
+  readonly dependencyPathsExcluded: number
+}
+
+export interface RetrievalQueryOptions {
+  readonly includeDependencyPaths?: boolean
+  readonly metaFilter?: boolean
+  readonly extraStopwords?: readonly string[]
 }
 
 export interface RetrievalHit {
@@ -578,19 +612,38 @@ export function buildQuery(
   messages: readonly RequestMessage[],
   toolCalls: ReadonlyMap<string, ToolCallInfo>,
   window = QUERY_WINDOW,
+  queryOptions: RetrievalQueryOptions = {},
 ): RetrievalQuery {
   const terms = new Map<string, number>()
+  const lastSeen = new Map<string, number>()
   const paths = new Set<string>()
+  const metaFilter = queryOptions.metaFilter !== false
+  const metaStopwords = metaFilter ? metaStopwordSet(queryOptions.extraStopwords) : new Set<string>()
+  const includeDependencyPaths = queryOptions.includeDependencyPaths === true
   let toolOnly = 0
   let injected = 0
+  let dependencyPathsExcluded = 0
+  let sequence = 0
 
   const addText = (text: string, weight: number): void => {
     const seen = new Set<string>()
+    sequence += 1
     for (const term of queryTokens(redactCredentials(text).slice(0, QUERY_TEXT_LIMIT))) {
       if (CONTINUATION.has(term) || seen.has(term) || isOpaqueTerm(term)) continue
+      if (metaStopwords.has(term)) continue
       seen.add(term)
       terms.set(term, Math.min(MAX_TERM_WEIGHT, (terms.get(term) ?? 0) + weight))
+      lastSeen.set(term, sequence)
     }
+  }
+
+  const addPath = (path: string): void => {
+    if (!path || path === "." || path === "/") return
+    if (!includeDependencyPaths && isDependencyPath(path)) {
+      dependencyPathsExcluded += 1
+      return
+    }
+    paths.add(path)
   }
 
   const contributing: RequestMessage[] = []
@@ -620,9 +673,19 @@ export function buildQuery(
   }
 
   const used = contributing.slice(-Math.max(1, window))
-  const anchor = [...contributing].reverse().find(isSubstantiveUserMessage)
+  const anchorIndex = [...contributing.keys()].reverse().find((index) => {
+    const message = contributing[index]
+    return message !== undefined && isSubstantiveUserMessage(message)
+  })
+  const anchor = anchorIndex !== undefined ? contributing[anchorIndex] : undefined
+  const anchorStale = anchor !== undefined && !used.includes(anchor)
+  const anchorAge = anchor === undefined
+    ? -1
+    : anchorStale
+      ? contributing.length - 1 - (anchorIndex as number)
+      : 0
 
-  if (anchor && !used.includes(anchor)) used.unshift(anchor)
+  if (anchor && anchorStale) used.unshift(anchor)
 
   // Paths are capped at QUERY_PATH_LIMIT; keep the task anchor's paths and
   // the newest contributing messages first so old window paths cannot crowd
@@ -636,33 +699,33 @@ export function buildQuery(
     for (const part of partsOf(message.content)) {
       if (!isRecord(part)) continue
       if (part.type === "text" && typeof part.text === "string") {
-        for (const path of extractPaths(redactCredentials(part.text))) paths.add(path)
+        for (const path of extractPaths(redactCredentials(part.text))) addPath(path)
         continue
       }
       if (part.type === "tool-call") {
         const id = typeof part.id === "string" ? part.id : undefined
         const call = id ? toolCalls.get(id) : undefined
         if (!call) continue
-        for (const raw of getFilePaths(call.name, call.input)) {
-          const path = normalizePath(raw)
-          if (!path || path === "." || path === "/") continue
-          paths.add(path)
-        }
+        for (const raw of getFilePaths(call.name, call.input)) addPath(normalizePath(raw))
       }
     }
   }
 
   for (const message of used) {
     const user = message.role === "user"
+    const weight = user ? (anchorStale && message === anchor ? 1 : 3) : 1
     for (const part of partsOf(message.content)) {
       if (!isRecord(part) || part.type !== "text" || typeof part.text !== "string") continue
       const text = redactCredentials(part.text)
-      addText(stripTextPaths(text), user ? 3 : 1)
+      addText(stripTextPaths(text), weight)
     }
   }
 
   const boundedTerms = [...terms.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .sort((a, b) =>
+      b[1] - a[1]
+      || (lastSeen.get(b[0]) ?? 0) - (lastSeen.get(a[0]) ?? 0)
+      || a[0].localeCompare(b[0]))
     .slice(0, QUERY_TERM_LIMIT)
 
   const selectedPaths = [...paths].slice(0, QUERY_PATH_LIMIT)
@@ -676,6 +739,8 @@ export function buildQuery(
       used: used.length,
       toolOnly,
       injected,
+      anchorAge,
+      dependencyPathsExcluded,
     },
     gated: terms.size < MIN_SUBSTANTIVE_TERMS && selectedPaths.length === 0,
   }
