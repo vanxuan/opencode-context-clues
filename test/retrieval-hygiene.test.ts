@@ -36,6 +36,19 @@ test("buildQuery excludes dependency and build paths by default and counts them"
   assert.equal(included.window.dependencyPathsExcluded ?? 0, 0)
 })
 
+test("buildQuery ignores stub marker values as paths", () => {
+  const messages = [
+    userMessage("inspect checkout"),
+    callMessage("call-1", "read", { filePath: "..." }),
+    callMessage("call-2", "shell", { command: "..." }),
+    callMessage("call-3", "read", { filePath: "src/checkout.ts" }),
+  ]
+  const query = buildQuery(messages, indexToolCalls(messages))
+  assert.ok(query.paths.includes("src/checkout.ts"))
+  assert.equal(query.paths.includes("..."), false)
+  assert.equal(query.paths.some((path) => /^\.+$/.test(path)), false)
+})
+
 test("buildQuery drops meta stopwords only from query terms, not document tokenization", () => {
   const messages = [
     userMessage("implement the jira ticket SWA-647 dryrun based on the release plan, save locally and ensure tests"),

@@ -269,12 +269,10 @@ export default Plugin.define({
           return
         }
 
-        const fixed = estimateSystem(
-          event.system,
-          options.charsPerToken,
-          options.denseCharsPerToken,
-        )
-          + estimateTools(event.tools, options.charsPerToken, options.denseCharsPerToken)
+        // Fixed system/tool definitions are ordinary code; density heuristics
+        // inflated them by ~18% on 2026-12-22 Magento traffic.
+        const fixed = estimateSystem(event.system, options.charsPerToken)
+          + estimateTools(event.tools, options.charsPerToken)
         const available = ceiling - fixed
         if (available <= 0) {
           logger.warn("fixed system and tool definitions exceed the context ceiling", {

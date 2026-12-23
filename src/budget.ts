@@ -306,15 +306,23 @@ function isDenseString(text: string): boolean {
     ? text.slice(0, DENSE_SAMPLE_CHARS) + text.slice(-DENSE_SAMPLE_CHARS)
     : text
   let whitespace = 0
+  let longestRun = 0
+  let run = 0
   for (let index = 0; index < sample.length; index += 1) {
     const code = sample.charCodeAt(index)
-    if (code === 32 || code === 9 || code === 10 || code === 13) whitespace += 1
+    if (code === 32 || code === 9 || code === 10 || code === 13) {
+      whitespace += 1
+      run = 0
+    } else {
+      run += 1
+      if (run > longestRun) longestRun = run
+    }
   }
   const punctuation = sample.match(DENSE_PUNCTUATION)?.length ?? 0
   const digits = sample.match(DENSE_DIGIT)?.length ?? 0
   const symbolRatio = (punctuation + digits) / sample.length
   const whitespaceRatio = whitespace / sample.length
-  return symbolRatio >= 0.16 || (whitespaceRatio <= 0.05 && symbolRatio >= 0.05)
+  return longestRun >= 600 && symbolRatio >= 0.2 && whitespaceRatio <= 0.12
 }
 
 function stringTokens(text: string, ratio: number, denseRatio: number): number {

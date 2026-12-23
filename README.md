@@ -150,7 +150,7 @@ to 03:36 (actual prompt 209,175).
 | `retrievalExtraStopwords` | `[]` | Extra query-only stopwords folded like document tokens. |
 | `maxOutputTokens` | unset | Optional cap for `event.options.maxTokens`. |
 | `charsPerToken` | `4` | Conservative character-to-token ratio for prose. |
-| `denseCharsPerToken` | `2.8` | Lower ratio for long dense JSON/source-map/minified tool output; `0` disables density detection. |
+| `denseCharsPerToken` | `2.8` | Lower ratio for long dense JSON/source-map/minified tool output (only strings with a 600+ char unbroken run, 20%+ symbol ratio, and little whitespace); `0` disables density detection. |
 | `fallbackContextWindow` | `0` | Used when the model registry has no limit; `0` disables enforcement. |
 | `logLevel` | `"error"` | `silent`, `error`, `info`, or `debug`. `debug` adds a per-request `diagnostics` block. |
 | `logFile` | unset | Optional JSON-lines log file. |

@@ -31,6 +31,13 @@ test("dense JSON/source-map output estimates lower chars per token than prose", 
   assert.ok(adaptive > uniform * 1.3)
 })
 
+test("ordinary code with punctuation uses the prose ratio", () => {
+  const code = Array.from({ length: 120 }, (_, index) =>
+    `  if ($order[${index}]->getState() !== 'pending') { $this->logger->debug("skip {$order->getId()}"); }`).join("\n")
+  assert.ok(code.length > 8_000)
+  assert.equal(estimateTokens(code, 4, 2.8), Math.ceil(code.length / 4))
+})
+
 test("denseCharsPerToken 0 disables density detection and a larger value never raises the ratio", () => {
   const dense = denseFixture()
   assert.equal(estimateTokens(dense, 4, 0), estimateTokens(dense, 4))

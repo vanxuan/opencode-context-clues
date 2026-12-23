@@ -638,7 +638,7 @@ export function buildQuery(
   }
 
   const addPath = (path: string): void => {
-    if (!path || path === "." || path === "/") return
+    if (!path || /^\.+$/.test(path) || path === "/") return
     if (!includeDependencyPaths && isDependencyPath(path)) {
       dependencyPathsExcluded += 1
       return
