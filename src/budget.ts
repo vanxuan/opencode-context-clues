@@ -1175,6 +1175,16 @@ function trimOldReasoning(
  * enough to cover the remaining deficit (never below `minToolResultTokens`).
  * In a long session the overage is often a burst of new, individually small
  * results; a fixed cap alone cannot recover from that.
+ *
+ * Deficit-aware shaving only runs when the candidates can actually cover the
+ * deficit. If even capping every eligible result to the floor leaves the
+ * request over, the fixed floor (envelope, placeholders, fixed system/tools)
+ * already exceeds the budget and no amount of fresh-result loss can fit it:
+ * the 2026-12-23 Magento session kept every tool output at ~200 tokens, so the
+ * model could not read a file and looped on ever smaller reads while each turn
+ * added envelope and placeholders. Leave results below the cap intact and only
+ * enforce the configured maximum, so the request stays over-budget and the
+ * episode logging can point at compaction instead.
  */
 function capRecentResults(
   messages: readonly RequestMessage[],
@@ -1185,17 +1195,19 @@ function capRecentResults(
   const cap = Math.max(0, Math.floor(input.maxRecentToolResultTokens ?? 0))
   if (cap <= 0) return { count: 0, saved: 0 }
 
-  let count = 0
-  let saved = 0
   const floor = Math.max(16, Math.min(cap, Math.floor(input.minToolResultTokens)))
+  const candidates: {
+    readonly part: ToolResultPart
+    readonly oldTokens: number
+    readonly floorTokens: number
+  }[] = []
+  let maxSaved = 0
 
-  outer: for (let index = protectedFrom; index < messages.length; index += 1) {
+  for (let index = protectedFrom; index < messages.length; index += 1) {
     const message = messages[index]
     if (!message) continue
 
     for (const part of partsOf(message.content)) {
-      const remaining = currentTokens - saved - input.availableTokens
-      if (remaining <= 0) break outer
       if (!isToolResultPart(part)) continue
       if (input.ledger?.has(part.id)) continue
       if (isProtected(part, input)) continue
@@ -1203,21 +1215,52 @@ function capRecentResults(
       const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
       if (oldTokens <= floor) continue
 
-      // Leave a small margin for envelope estimation and never exceed the cap.
-      const target = Math.max(floor, Math.min(cap, oldTokens - remaining - 8))
-      if (target >= oldTokens) continue
+      const floorText = cappedPlaceholder(part, oldTokens, floor, input)
+      const floorTokens = estimateTokens(
+        replacementResult(part.result, floorText),
+        input.charsPerToken,
+        input.denseCharsPerToken,
+      )
+      if (floorTokens >= oldTokens) continue
 
-      const text = cappedPlaceholder(part, oldTokens, target, input)
-      const replacement = replacementResult(part.result, text)
-      const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
-      if (newTokens >= oldTokens) continue
-
-      notifyRewrite(input, part, textOf(part.result.value), "truncated")
-      part.result = replacement
-      input.ledger?.set(part.id, { kind: "truncated", text })
-      count += 1
-      saved += oldTokens - newTokens
+      candidates.push({ part, oldTokens, floorTokens })
+      maxSaved += oldTokens - floorTokens
     }
+  }
+
+  if (candidates.length === 0) return { count: 0, saved: 0 }
+
+  const canFit = maxSaved >= currentTokens - input.availableTokens
+  let count = 0
+  let saved = 0
+
+  outer: for (const candidate of candidates) {
+    const remaining = currentTokens - saved - input.availableTokens
+    if (remaining <= 0) break
+    const { part, oldTokens } = candidate
+
+    let target: number
+    if (canFit) {
+      // Leave a small margin for envelope estimation and never exceed the cap.
+      target = Math.max(floor, Math.min(cap, oldTokens - remaining - 8))
+    } else {
+      // Still enforce the configured maximum, but never shave below it when
+      // the request cannot be made to fit anyway.
+      if (oldTokens <= cap) continue
+      target = cap
+    }
+    if (target >= oldTokens) continue
+
+    const text = cappedPlaceholder(part, oldTokens, target, input)
+    const replacement = replacementResult(part.result, text)
+    const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
+    if (newTokens >= oldTokens) continue
+
+    notifyRewrite(input, part, textOf(part.result.value), "truncated")
+    part.result = replacement
+    input.ledger?.set(part.id, { kind: "truncated", text })
+    count += 1
+    saved += oldTokens - newTokens
   }
 
   return { count, saved }

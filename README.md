@@ -130,7 +130,7 @@ to 03:36 (actual prompt 209,175).
 | `truncateHeadroomRatio` | `0.20` | Share of the available message budget freed as headroom by one truncation batch. Larger values rewrite more old results at once, trading earlier loss of old results for fewer batch cache misses in fast-growing sessions. |
 | `truncateHeadroomTokens` | `40000` | Cap on that batch headroom, in estimated tokens. |
 | `trimReasoning` | `"off"` | `off` or `last-resort`. The latter replaces every eligible old plain reasoning part in one pass, after tool-result truncation when old results can fit the request, or before it when even rewriting every eligible old result cannot fit it. One pass keeps the trim frontier at the tail and the cached prefix stable. Signed, encrypted, and redacted reasoning is never touched; provider metadata that only names the reasoning field is preserved. |
-| `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; `0` disables the pass. |
+| `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; deficit-aware shaving below the cap only runs when capping the eligible tail can actually bring the request under budget, otherwise results above the cap are trimmed to it and smaller fresh results are left intact. `0` disables the pass. |
 | `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. `0` disables the pass. |
 | `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old tool results at or below `minToolResultTokens` are replaced header-only and committed, so their call inputs become eligible in the same pass. Off by default so `minToolResultTokens` keeps protecting small outputs. |
 | `stubOldToolInputs` | `false` | Last-resort pass: when still over budget, replace every old ledger-backed tool-call input value with a compact marker in one pass (top-level keys kept); protected calls, the protected tail, and calls without committed results are untouched. |
@@ -275,8 +275,15 @@ left. `maxRecentToolResultTokens` then caps results in the protected tail,
 oldest first, so the newest result is trimmed last. That pass is deficit-aware:
 a result already below the configured cap is still trimmed when the request is
 over, so a burst of individually small new results cannot keep the request above
-the ceiling. These passes are off by default; expect them only on requests whose
-fixed cost, instructions, and recent turn already exceed the ceiling.
+the ceiling. The deficit-aware shave only runs when capping every eligible tail
+result could actually cover the deficit; when the fixed floor (envelope,
+placeholders, fixed system/tools) already exceeds the budget, results at or
+below the cap are left intact and only results above the cap are trimmed to it.
+That leaves a saturated session over budget with readable tool output instead of
+shaving fresh results to the 200-token floor and inviting the model to loop on
+ever smaller reads (0.2.17). These passes are off by default; expect them only
+on requests whose fixed cost, instructions, and recent turn already exceed the
+ceiling.
 
 Once a result is rewritten, the decision is committed to a per-session ledger.
 Later requests re-apply the stored placeholder verbatim, and new rewrites are

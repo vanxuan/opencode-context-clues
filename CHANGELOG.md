@@ -4,6 +4,29 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.17 - 2026-12-23
+
+- **Saturated sessions no longer shave fresh tool results they cannot make
+  fit.** The 2026-12-23 Magento window (one `SWA-556` session, 2,060 messages,
+  1,138 ledger entries) carried a fixed floor of about 74k placeholder tokens
+  plus about 74k envelope tokens against a 170,466-token message budget. From
+  10:39Z to 10:53Z, 45 requests stayed over the ceiling; on each one
+  `capRecentResults` shaved 1-5 fresh tool results to the 200-token
+  `minToolResultTokens` floor and committed the caps to the ledger even though
+  the request still did not fit. The model then re-read files in smaller and
+  smaller chunks (its reasoning repeatedly noted the ~200-token output cap),
+  each turn adding envelope and placeholders and making the floor worse.
+  `capRecentResults` now computes the maximum savings from capping every
+  eligible recent result to the floor and only shaves below
+  `maxRecentToolResultTokens` when that can bring the request under budget.
+  When the request cannot fit, results at or below the cap are left intact
+  (with no ledger commit) and only results larger than the cap are trimmed to
+  the cap, so the session stays over budget with readable tool output and the
+  existing episode logging still points at compaction.
+- **Validation.** 186 tests on Node 24.23.0, typecheck clean; two new budget
+  tests cover skipping the shave at an irrecoverable floor and enforcing the
+  cap on an oversized recent result.
+
 ## 0.2.15 - 2026-12-22
 
 - **Estimator undercount on dense tool output.** In the 2026-12-21 Magento

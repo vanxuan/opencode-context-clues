@@ -1372,6 +1372,49 @@ test("newest-result capping respects protection rules", () => {
   assert.equal(partOf(message).result.value, big(40_000))
 })
 
+test("skips shaving fresh recent results when even a floor cap cannot fit the request", () => {
+  const original = `must keep this tool output\n${"r".repeat(1_600)}`
+  const recent = toolMessage("newest", "read", original)
+  const ledger = new Map<string, LedgerRewrite>()
+  const result = fitContext({
+    messages: [textMessage(big(40_000)), recent],
+    availableTokens: 5_000,
+    keepRecentMessages: 1,
+    minToolResultTokens: 200,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    maxRecentToolResultTokens: 50_000,
+    ledger,
+  })
+
+  // The 10k-token user text alone exceeds the 5k budget, so capping the fresh
+  // read cannot fit the request; shaving it to the 200-token floor would only
+  // give the model an unusable fragment and commit it to the ledger.
+  assert.equal(result.overBudget, true)
+  assert.equal(result.recentCapped, 0)
+  assert.equal(partOf(recent).result.value, original)
+  assert.equal(ledger.size, 0)
+})
+
+test("still enforces the maximum on an oversized recent result when the request cannot fit", () => {
+  const recent = toolMessage("newest", "read", big(400_000))
+  const result = fitContext({
+    messages: [textMessage(big(40_000)), recent],
+    availableTokens: 5_000,
+    keepRecentMessages: 1,
+    minToolResultTokens: 200,
+    charsPerToken: 4,
+    truncateToolResults: true,
+    maxRecentToolResultTokens: 50_000,
+  })
+
+  assert.equal(result.overBudget, true)
+  assert.equal(result.recentCapped, 1)
+  const text = String(partOf(recent).result.value)
+  assert.match(text, /Capped read output/)
+  assert.ok(estimateTokens(text, 4) > 40_000, `capped result was too small: ${estimateTokens(text, 4)}`)
+})
+
 test("caps the oldest protected-tail result first and leaves newer small results alone", () => {
   const older = toolMessage("older", "shell", big(240_000))
   const newer = toolMessage("newer", "shell", big(400))
