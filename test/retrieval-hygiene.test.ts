@@ -100,6 +100,62 @@ test("stale task anchors get less term weight than recent anchors and report anc
   assert.ok(stale.paths[0]?.endsWith("old.ts"))
 })
 
+test("command instruction templates do not become stale retrieval anchors", () => {
+  const template = [
+    "# Web Feature End-to-End Verification",
+    "",
+    "## Goal",
+    "",
+    "Verify that the implemented web feature works end-to-end using a real browser.",
+    "Capture assertions during the page flow and confirm every affected control behaves correctly.",
+    "Check that buttons, forms, and navigation behave on desktop and mobile viewports.",
+    "",
+    "## Execution Protocol",
+    "",
+    "1. Read the plan and identify the affected actions and buttons.",
+    "2. Reproduce the bug in the desktop and mobile viewport.",
+    "3. Record assertions and DOM changes during the transition.",
+    "4. Re-run the verification checklist before submitting the closeout report.",
+    "",
+    "## Verification Checklist",
+    "",
+    "- Confirm the task is complete and no assertion fails.",
+    "- Submit the closeout report with the affected files and observed changes.",
+  ].join("\n")
+  const messages: RequestMessage[] = [
+    userMessage("fix payment result history guard on the order access page"),
+  ]
+  for (let index = 0; index < 10; index += 1) {
+    messages.push(callMessage(`call-before-${index}`, "read", { path: `src/payment-${index}.js` }))
+  }
+  messages.push(userMessage(template))
+  for (let index = 10; index < 20; index += 1) {
+    messages.push(callMessage(`call-after-${index}`, "read", { path: `src/order-${index}.js` }))
+  }
+
+  const query = buildQuery(messages, indexToolCalls(messages))
+  assert.equal(query.terms.has("assertions"), false)
+  assert.equal(query.terms.has("during"), false)
+  assert.equal(query.terms.has("closeout"), false)
+  assert.ok(query.terms.has("payment") || query.terms.has("guard"))
+})
+
+test("buildQuery ignores temporary screenshot and media paths", () => {
+  const messages = [
+    userMessage(
+      "fix the order payment redirect; screenshot /tmp/opencode/see_36.0.png and acfcvn.localhost/media/headless/cart_promo.png",
+    ),
+    callMessage("call-1", "read", { filePath: "/tmp/opencode/see_42.0.png" }),
+    callMessage("call-2", "shell", { command: "ffmpeg -i /tmp/opencode/screen-capture.webm frame.png" }),
+    callMessage("call-3", "read", { filePath: "/var/www/html/ecom-headless/src/order/payment.ts" }),
+  ]
+  const query = buildQuery(messages, indexToolCalls(messages))
+  assert.ok(query.paths.includes("/var/www/html/ecom-headless/src/order/payment.ts"))
+  assert.equal(query.paths.some((path) => /\.(png|jpe?g|webm|mp4)$/i.test(path)), false)
+  assert.equal(query.terms.has("png"), false)
+  assert.equal(query.terms.has("webm"), false)
+})
+
 test("bounded term selection prefers recent terms on equal weight", () => {
   // Build 70 one-weight assistant terms; only the newest should survive the cap.
   const oldTerms = Array.from({ length: 70 }, (_, index) => `alpha${String(index).padStart(2, "0")}`)

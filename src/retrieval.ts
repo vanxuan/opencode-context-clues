@@ -91,6 +91,25 @@ const FILE_EXTENSIONS = [
 ] as const
 
 /**
+ * Screenshot, recording, and other binary media paths are never retrieval
+ * anchors: they crowd the 8-path query budget with ephemeral `/tmp/opencode`
+ * artifacts and never match textual chunks. The 2026-12-23 Magento window had
+ * screenshot/video paths in 114 requests, including
+ * `/tmp/opencode/screen-capture.webm` as the first path for all 43
+ * post-compaction requests.
+ */
+const MEDIA_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tiff", "tif",
+  "webm", "mp4", "mov", "m4v", "avi", "mkv",
+  "mp3", "wav", "ogg", "flac", "m4a",
+])
+
+function isMediaPath(value: string): boolean {
+  const extension = /\.([a-z0-9]+)$/i.exec(normalizePath(value))?.[1]?.toLowerCase()
+  return extension !== undefined && MEDIA_EXTENSIONS.has(extension)
+}
+
+/**
  * Broad candidate matcher: any multi-segment slash path, or a bare filename
  * with a known extension. Candidates are validated before they become boost
  * paths; text is sanitized whether or not the candidate is plausible.
@@ -315,6 +334,7 @@ function isPlausiblePath(value: string): boolean {
   if (NON_FILE_DOTTED.has(normalized.toLowerCase())) return false
 
   const extension = /\.([a-z0-9]+)$/i.exec(normalized)?.[1]?.toLowerCase()
+  if (extension && MEDIA_EXTENSIONS.has(extension)) return false
   if (extension && (FILE_EXTENSIONS as readonly string[]).includes(extension)) return true
 
   const segments = normalized.split("/").filter(Boolean)
@@ -385,6 +405,7 @@ function extractPaths(text: string): string[] {
 function stripTextPaths(text: string): string {
   const withoutPaths = text.replace(URL_PATTERN, " ").replace(PATH_CANDIDATE, (raw) => {
     const match = normalizeExtractedPath(stripPathDecoration(raw))
+    if (isMediaPath(match)) return " "
     if (isPlausiblePath(match)) return ` ${basename(match)} `
 
     const segments = match.split("/").filter(Boolean)
@@ -590,6 +611,31 @@ function substantiveTerms(text: string): string[] {
   return queryTokens(text).filter((term) => !CONTINUATION.has(term) && !isOpaqueTerm(term))
 }
 
+const INSTRUCTION_TITLE = /^#\s+\S/
+const INSTRUCTION_SECTION = /^##\s+\S/gm
+const INSTRUCTION_BULLET = /^(?:[-*+]|\d+[.)])\s+\S/gm
+const MIN_INSTRUCTION_TEMPLATE_CHARS = 600
+
+/**
+ * Slash commands and skill documents are injected as user-role markdown
+ * instruction templates, not typed task prompts. On the 2026-12-23 Magento
+ * window `/web-feature-e2e-verification` became the stale anchor for 284
+ * requests and contributed only template vocabulary (`during`, `assertions`,
+ * `buttons`, ...) to the BM25 query. Treat a template as a fallback anchor
+ * only, so it stays usable when it carries the session's only prompt/arguments
+ * but a real earlier task prompt wins over its stale boilerplate.
+ */
+function isInstructionTemplate(message: RequestMessage): boolean {
+  if (message.role !== "user") return false
+  const text = messageText(message).trim()
+  if (text.length < MIN_INSTRUCTION_TEMPLATE_CHARS) return false
+  if (!INSTRUCTION_TITLE.test(text)) return false
+  const sections = text.match(INSTRUCTION_SECTION)?.length ?? 0
+  if (sections < 2) return false
+  const bullets = text.match(INSTRUCTION_BULLET)?.length ?? 0
+  return bullets >= 3
+}
+
 function isSubstantiveUserMessage(message: RequestMessage): boolean {
   return message.role === "user"
     && !isInjectedMessage(message)
@@ -639,6 +685,7 @@ export function buildQuery(
 
   const addPath = (path: string): void => {
     if (!path || /^\.+$/.test(path) || path === "/") return
+    if (isMediaPath(path)) return
     if (!includeDependencyPaths && isDependencyPath(path)) {
       dependencyPathsExcluded += 1
       return
@@ -673,10 +720,19 @@ export function buildQuery(
   }
 
   const used = contributing.slice(-Math.max(1, window))
-  const anchorIndex = [...contributing.keys()].reverse().find((index) => {
+  let anchorIndex: number | undefined
+  let templateAnchorIndex: number | undefined
+  for (let index = contributing.length - 1; index >= 0; index -= 1) {
     const message = contributing[index]
-    return message !== undefined && isSubstantiveUserMessage(message)
-  })
+    if (!message || !isSubstantiveUserMessage(message)) continue
+    if (isInstructionTemplate(message)) {
+      if (templateAnchorIndex === undefined) templateAnchorIndex = index
+      continue
+    }
+    anchorIndex = index
+    break
+  }
+  if (anchorIndex === undefined) anchorIndex = templateAnchorIndex
   const anchor = anchorIndex !== undefined ? contributing[anchorIndex] : undefined
   const anchorStale = anchor !== undefined && !used.includes(anchor)
   const anchorAge = anchor === undefined
@@ -768,7 +824,11 @@ export function currentToolPaths(
       const id = typeof part.id === "string" ? part.id : undefined
       const call = id ? toolCalls.get(id) : undefined
       if (!call) continue
-      for (const path of getFilePaths(call.name, call.input)) paths.add(normalizePath(path))
+      for (const path of getFilePaths(call.name, call.input)) {
+        const normalized = normalizePath(path)
+        if (!normalized || /^\.+$/.test(normalized) || isMediaPath(normalized)) continue
+        paths.add(normalized)
+      }
     }
 
     if (sawCall) return [...paths]

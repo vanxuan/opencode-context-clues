@@ -4,6 +4,38 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.18 - 2026-12-24
+
+- **2026-12-23/24 Magento log analysis.** `magento:/tmp/context-clues.log`
+  (4.07 MB, 1,654 records) first validates 0.2.17: the 43 over-budget requests
+  from `11:11:46Z` to `11:18:20Z` all have `recentCapped: 0` (fresh results
+  stay readable), then host compaction at `11:19:49Z` resets the ledger and
+  the session runs 43 clean requests under the new 241,808 ceiling. Two
+  retrieval defects remain:
+- **Command/skill templates became stale retrieval anchors.** In session
+  `ses_d62d87d1effeL4aKsRiu7bZa9c`, a user-role `/web-feature-e2e-verification`
+  markdown template (2,208 chars, H1 + sections + numbered steps) was the most
+  recent substantive user message at `02:48:12Z`. For the next 284 requests
+  (`02:48:12Z`-`03:20:35Z`) the BM25 query was built only from template
+  vocabulary (`during`, `assertions`, `ds`, `actions`, `buttons`, ...),
+  because tool-call-only messages contribute no terms and the stale anchor
+  supplied all of them. Anchor selection now prefers a non-template earlier
+  user prompt and uses an instruction template only as a fallback when no
+  other substantive prompt exists.
+- **Temporary screenshot and video paths crowded the query paths.**
+  `paths` carried `.png`/`.webm` artifacts in 114 of 966 requests on 0.2.16
+  and 46 of 86 on 0.2.17; all 43 post-compaction requests had
+  `/tmp/opencode/screen-capture.webm` from the summary as their first path,
+  and 0.2.16 had hundreds of `/tmp/opencode/see_*.png` / `final_*.png` paths.
+  Media extensions (`png`, `jpg`, `jpeg`, `gif`, `webp`, `bmp`, `ico`, `avif`,
+  `tiff`, `webm`, `mp4`, `mov`, `avi`, `mkv`, `mp3`, `wav`, ...) are now
+  rejected by `addPath`, `isPlausiblePath`, and text path stripping, so they
+  neither occupy the eight-path budget nor leak `png`/`webm` tokens; dot-only
+  tool paths such as `...` are also dropped from `currentToolPaths`.
+- **Validation.** `npm run check` passes with 188 tests on Node 24.23.0
+  (typecheck clean); two new `retrieval-hygiene.test.ts` tests cover template
+  anchor demotion and media-path filtering, and both fail on 0.2.17.
+
 ## 0.2.17 - 2026-12-23
 
 - **Saturated sessions no longer shave fresh tool results they cannot make
