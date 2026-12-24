@@ -4,6 +4,33 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.19 - 2026-12-24
+
+- **2026-12-24 Magento log analysis.** `magento:/tmp/context-clues.log`
+  (4.58 MB, 1,829 records) covers 175 requests on 0.2.18 across two sessions
+  (`ses_d5e067c0effe6y8tEJQBFHC3T3` post-compaction SWA-556 and
+  `ses_d63115296ffengaMNNIJx29hMH` SWA-654). Validation is clean: 0
+  over-budget requests, 0 warnings/errors, no recent-result shave, no
+  duplicate/small-result/input-stub rewrites, and every `residual` bucket
+  sums exactly to `afterTokens`. Two retrieval-hygiene defects remain:
+- **Host system messages fed the retrieval query.** On 0.2.18 the user-role
+  filter skipped injected wrappers, but `role: "system"` messages were treated
+  as contributing conversation: in SWA-556 post-compaction requests
+  (`02:07:04Z`-`02:07:23Z`) the `Today's date is now: Thu Dec 24 2026` notice
+  supplied `2026`, `date`, `dec`, `thu`, and `today` as top query terms, and in
+  the first three SWA-654 requests (`02:46:56Z`-`02:47:07Z`) the project
+  reference block added `/var/www/html/magento` as a query path. System-role
+  messages now count as injected, contributing neither terms nor paths.
+- **English contractions leaked fragments into the query.** `I'll` produced
+  `ll` in SWA-654 assistant text, and `don't`/`we've`/`they're` similarly
+  produce `don`, `ve`, `re`. `foldContractions` normalizes curly apostrophes,
+  collapses negative auxiliaries (`don't` -> `do`, then dropped as stopword),
+  and strips `'s/'t/'re/'ve/'ll/'d/'m` before query tokenization and the
+  document tokenizer.
+- **Validation.** `npm run check` passes with 190 tests on Node 24.23.0
+  (typecheck clean); two new `retrieval-hygiene.test.ts` tests cover system
+  messages and contraction fragments.
+
 ## 0.2.18 - 2026-12-24
 
 - **2026-12-23/24 Magento log analysis.** `magento:/tmp/context-clues.log`

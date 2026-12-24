@@ -156,6 +156,38 @@ test("buildQuery ignores temporary screenshot and media paths", () => {
   assert.equal(query.terms.has("webm"), false)
 })
 
+test("system messages do not become retrieval terms or paths", () => {
+  const messages: RequestMessage[] = [
+    userMessage("fix order payment redirect"),
+    {
+      role: "system",
+      content: "Today's date is now: Thu Dec 24 2026\nNew project references are available in addition to those previously listed:\n  <reference>\n    <name>magento</name>\n    <path>/var/www/html/magento/</path>\n    <description>Magento 2.4.7-p3 Enterprise (Adobe Commerce).</description>\n  </reference>",
+    },
+    callMessage("call-1", "shell", { command: "git status" }),
+  ]
+  const query = buildQuery(messages, indexToolCalls(messages))
+  assert.equal(query.terms.has("2026"), false)
+  assert.equal(query.terms.has("date"), false)
+  assert.equal(query.terms.has("today"), false)
+  assert.equal(query.terms.has("thu"), false)
+  assert.equal(query.paths.includes("/var/www/html/magento"), false)
+  assert.ok(query.terms.has("payment"))
+  assert.equal(query.window.injected, 1)
+})
+
+test("contractions do not leak fragments such as ll, ve, don, or re", () => {
+  assert.equal(tokenize("I'll verify we've fixed don't they're won't").some((term) =>
+    ["ll", "ve", "don", "re", "won"].includes(term)), false)
+  const messages: RequestMessage[] = [
+    userMessage("I'll verify we've fixed the order redirect, don't change unrelated files."),
+  ]
+  const query = buildQuery(messages, indexToolCalls(messages))
+  assert.equal(query.terms.has("ll"), false)
+  assert.equal(query.terms.has("ve"), false)
+  assert.equal(query.terms.has("don"), false)
+  assert.ok(query.terms.has("redirect"))
+})
+
 test("bounded term selection prefers recent terms on equal weight", () => {
   // Build 70 one-weight assistant terms; only the newest should survive the cap.
   const oldTerms = Array.from({ length: 70 }, (_, index) => `alpha${String(index).padStart(2, "0")}`)

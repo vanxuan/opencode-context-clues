@@ -433,7 +433,7 @@ function foldText(text: string): string {
 /** Split identifiers and paths into lowercase terms, dropping stopwords. */
 export function tokenize(text: string): string[] {
   if (!text) return []
-  return foldText(text)
+  return foldContractions(foldText(text))
     // Split camelCase only when the uppercase letter starts a word
     // (`fooBar` -> `foo Bar`, `v2Beta` -> `v2 Beta`). A digit alone is not a
     // boundary: uppercase hex/ID runs such as a 64-char SHA256 have digits
@@ -588,9 +588,23 @@ function isWeakNumber(token: string): boolean {
  * survive, so `orderItem2` still contributes `order` while no mixed fragment
  * leaks. The document index keeps using plain `tokenize`.
  */
+/**
+ * Fold English contractions before punctuation splitting so `I'll` does not
+ * produce `ll`, `we've` does not produce `ve`, and `don't` does not produce
+ * `don` (seen in the 2026-12-24 Magento SWA-654 window). Negative auxiliaries
+ * collapse to their base auxiliary and are then dropped as stopwords.
+ */
+function foldContractions(text: string): string {
+  return text
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\bwon't\b/gi, "will")
+    .replace(/\b((?:can|could|did|does|do|had|has|have|is|must|need|should|was|were|would))n't\b/gi, "$1")
+    .replace(/([A-Za-z])'(?:s|t|re|ve|ll|d|m)\b/gi, "$1")
+}
+
 function queryTokens(text: string): string[] {
   const tokens: string[] = []
-  const redacted = foldText(redactCredentials(text))
+  const redacted = foldContractions(foldText(redactCredentials(text)))
   for (const run of redacted.split(/[^A-Za-z0-9]+/)) {
     if (!run) continue
     if (!isOpaqueTerm(run)) {
@@ -640,6 +654,17 @@ function isSubstantiveUserMessage(message: RequestMessage): boolean {
   return message.role === "user"
     && !isInjectedMessage(message)
     && substantiveTerms(messageText(message)).length >= MIN_SUBSTANTIVE_TERMS
+}
+
+/**
+ * Host-injected system messages (`Today's date is now: ...`, project reference
+ * blocks with `<path>/var/www/html/magento/</path>`) are not conversation.
+ * They were counted as contributing messages, so on the 2026-12-24 Magento
+ * window the date supplied `2026`/`date`/`dec`/`thu`/`today` to the BM25 query
+ * and the reference path `/var/www/html/magento` occupied a query path slot.
+ */
+function isSystemMessage(message: RequestMessage): boolean {
+  return message.role === "system"
 }
 
 /**
@@ -699,7 +724,7 @@ export function buildQuery(
     const parts = partsOf(message.content)
     const isTool = message.role === "tool"
       || parts.some((part) => isRecord(part) && part.type === "tool-result")
-    const isInjected = !isTool && isInjectedMessage(message)
+    const isInjected = !isTool && (isSystemMessage(message) || isInjectedMessage(message))
 
     if (isInjected) {
       injected += 1
