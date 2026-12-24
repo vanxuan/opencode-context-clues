@@ -109,8 +109,14 @@ export interface Options {
    * compact breaks that loop. `0` disables the request.
    */
   readonly autoCompactAfterCalls: number
-  /** Minimum seconds between automatic compaction requests for one session. */
+  /** Lower threshold used when trailing assistant turns are all tool calls. */
+  readonly autoCompactLoopAfterCalls: number
+  /** Consecutive tool-only assistant turns needed to consider it a loop. */
+  readonly autoCompactLoopToolTurns: number
+  /** Minimum seconds before the first automatic compaction retry. */
   readonly autoCompactCooldownSeconds: number
+  /** Upper bound for the exponential compaction retry backoff. */
+  readonly autoCompactMaxCooldownSeconds: number
   /** Master switch for request rewriting: size truncation and deduplication. */
   readonly truncateToolResults: boolean
   /** Collapse repeated calls with identical arguments and output to a pointer at the first output. */

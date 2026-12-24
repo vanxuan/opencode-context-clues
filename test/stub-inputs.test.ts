@@ -102,6 +102,35 @@ test("stubOldToolInputs defaults off and leaves old inputs as capped by maxToolI
   assert.ok(tiny.inputsStubbed > 0)
 })
 
+test("stubOldToolInputs leaves shell and read arguments intact", () => {
+  const messages: RequestMessage[] = [
+    { role: "user", content: [{ type: "text", text: "task" }] },
+    {
+      role: "assistant",
+      content: [
+        { type: "tool-call", id: "shell-long", name: "shell", input: { command: "sed -n '1,400p' " + "x".repeat(600), workdir: "/repo" } },
+        { type: "tool-call", id: "read-long", name: "read", input: { filePath: "/repo/src/" + "y".repeat(600) + ".ts" } },
+        { type: "tool-call", id: "write-long", name: "write", input: { filePath: "/repo/src/out.ts", content: "z".repeat(600) } },
+      ],
+    },
+    { role: "tool", content: [{ type: "tool-result", id: "shell-long", name: "shell", result: { type: "text", value: "ok" } }] },
+    { role: "tool", content: [{ type: "tool-result", id: "read-long", name: "read", result: { type: "text", value: "ok" } }] },
+    { role: "tool", content: [{ type: "tool-result", id: "write-long", name: "write", result: { type: "text", value: "ok" } }] },
+    { role: "user", content: [{ type: "text", text: "latest" }] },
+  ]
+  const result = fitContext(inputFor(messages, {
+    availableTokens: 200,
+    keepRecentMessages: 1,
+    maxToolInputTokens: 128,
+    stubOldToolInputs: true,
+  }))
+  const parts = messages[1]?.content as Array<{ id: string; input: Record<string, unknown> }>
+  assert.ok(String(parts.find((part) => part.id === "shell-long")?.input?.command).includes("sed -n"))
+  assert.ok(String(parts.find((part) => part.id === "read-long")?.input?.filePath).includes("/repo/src/"))
+  assert.equal(parts.find((part) => part.id === "write-long")?.input?.content, "[omitted]")
+  assert.ok(result.inputsStubbed >= 1)
+})
+
 test("stubOldToolInputs skips protected tail, uncommitted calls, protected calls, and tiny inputs", () => {
   const messages: RequestMessage[] = [
     { role: "user", content: [{ type: "text", text: "task" }] },

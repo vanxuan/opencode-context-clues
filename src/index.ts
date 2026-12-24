@@ -20,6 +20,7 @@ import type { SessionLedger } from "./ledger.js"
 import { createLedgerStore, hydrateLedger } from "./ledger-store.js"
 import { parseOptions, resolveCeiling } from "./options.js"
 import { isLongEpisode, trackOverBudget, type OverEpisode } from "./episodes.js"
+import { autoCompactCooldownMs, trailingToolOnlyTurns } from "./loop.js"
 import { getFilePaths, indexToolCalls } from "./protect.js"
 import {
   buildQuery,
@@ -234,6 +235,8 @@ export default Plugin.define({
     const overEpisodes = new Map<string, OverEpisode>()
     /** Last time an automatic compaction request was issued, per session. */
     const autoCompactAt = new Map<string, number>()
+    /** Attempts issued in the current over-budget episode, for backoff. */
+    const autoCompactAttempts = new Map<string, number>()
     const ledgerStore = createLedgerStore(ctx.storage, logger)
     const retrievalStates = new Map<string, RetrievalState>()
     const retrievalHydrated = new Set<string>()
@@ -533,7 +536,10 @@ export default Plugin.define({
           25,
           { totalTokens, excessTokens },
         )
-        if (!overBudget) autoCompactAt.delete(event.sessionID)
+        if (!overBudget) {
+          autoCompactAt.delete(event.sessionID)
+          autoCompactAttempts.delete(event.sessionID)
+        }
         if (episode?.kind === "recovered") {
           logger.info("context back under the ceiling", {
             recordType: "recovered",
@@ -601,22 +607,43 @@ export default Plugin.define({
         }
 
         const autoCompactState = overEpisodes.get(event.sessionID)
+        const toolOnlyTurns = trailingToolOnlyTurns(event.messages)
+        const loopSuspected =
+          options.autoCompactLoopAfterCalls > 0 &&
+          options.autoCompactLoopToolTurns > 0 &&
+          toolOnlyTurns >= options.autoCompactLoopToolTurns
+        const compactThreshold = loopSuspected
+          ? Math.min(options.autoCompactAfterCalls, options.autoCompactLoopAfterCalls)
+          : options.autoCompactAfterCalls
         if (
           options.mode === "enforce" &&
           overBudget &&
-          options.autoCompactAfterCalls > 0 &&
+          compactThreshold > 0 &&
           autoCompactState !== undefined &&
-          autoCompactState.calls >= options.autoCompactAfterCalls
+          autoCompactState.calls >= compactThreshold
         ) {
           const now = Date.now()
+          const attempts = autoCompactAttempts.get(event.sessionID) ?? 0
+          const cooldownMs = autoCompactCooldownMs(
+            options.autoCompactCooldownSeconds,
+            attempts,
+            options.autoCompactMaxCooldownSeconds,
+          )
           const last = autoCompactAt.get(event.sessionID) ?? 0
-          const cooldownMs = options.autoCompactCooldownSeconds * 1000
           if (now - last >= cooldownMs) {
             // Record the attempt before checking availability or awaiting the
             // host, so an unavailable or failing compact() is retried at most
             // once per cooldown instead of on every over-budget call.
             autoCompactAt.set(event.sessionID, now)
+            autoCompactAttempts.set(event.sessionID, attempts + 1)
             const overSeconds = Math.max(0, Math.round((now - autoCompactState.since) / 1000))
+            const trigger = loopSuspected ? "tool-only-loop" : "over-calls"
+            const nextCooldownMs = autoCompactCooldownMs(
+              options.autoCompactCooldownSeconds,
+              attempts + 1,
+              options.autoCompactMaxCooldownSeconds,
+            )
+            const cooldownSeconds = Math.round(nextCooldownMs / 1000)
             if (typeof ctx.session.compact !== "function") {
               logger.warn("automatic compaction unavailable on this host", {
                 recordType: "auto-compact-unavailable",
@@ -629,7 +656,10 @@ export default Plugin.define({
                 messages: event.messages.length,
                 overCalls: autoCompactState.calls,
                 overSeconds,
-                cooldownSeconds: options.autoCompactCooldownSeconds,
+                trigger,
+                toolOnlyTurns,
+                attempts: attempts + 1,
+                cooldownSeconds,
                 hint: "compact manually or start a new session",
               })
             } else {
@@ -646,7 +676,10 @@ export default Plugin.define({
                 reapplied,
                 overCalls: autoCompactState.calls,
                 overSeconds,
-                cooldownSeconds: options.autoCompactCooldownSeconds,
+                trigger,
+                toolOnlyTurns,
+                attempts: attempts + 1,
+                cooldownSeconds,
               })
               // Fire and forget: the request must not wait on host compaction.
               void Promise.resolve()
@@ -657,7 +690,8 @@ export default Plugin.define({
                     sessionID: event.sessionID,
                     overCalls: autoCompactState.calls,
                     overSeconds,
-                    cooldownSeconds: options.autoCompactCooldownSeconds,
+                    attempts: attempts + 1,
+                    cooldownSeconds,
                     error: String(error),
                   })
                 })
@@ -704,7 +738,10 @@ export default Plugin.define({
       stubOldToolInputs: options.stubOldToolInputs,
       smallResultLastResort: options.smallResultLastResort,
       autoCompactAfterCalls: options.autoCompactAfterCalls,
+      autoCompactLoopAfterCalls: options.autoCompactLoopAfterCalls,
+      autoCompactLoopToolTurns: options.autoCompactLoopToolTurns,
       autoCompactCooldownSeconds: options.autoCompactCooldownSeconds,
+      autoCompactMaxCooldownSeconds: options.autoCompactMaxCooldownSeconds,
       truncateToolResults: options.truncateToolResults,
       deduplicate: options.deduplicate,
       dedupeTools: options.dedupeTools,
@@ -744,6 +781,7 @@ export default Plugin.define({
       hydrated.clear()
       overEpisodes.clear()
       autoCompactAt.clear()
+      autoCompactAttempts.clear()
       retrievalStates.clear()
       retrievalHydrated.clear()
       for (const registration of registrations.reverse()) {

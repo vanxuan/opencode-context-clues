@@ -104,6 +104,47 @@ test("requests host compaction after sustained over-budget calls and respects co
   assert.deepEqual(host.compactCalls, ["ses_auto"])
 })
 
+test("requests compaction earlier when trailing assistant turns are all tool calls", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 2,
+    autoCompactAfterCalls: 20,
+    autoCompactLoopAfterCalls: 2,
+    autoCompactLoopToolTurns: 2,
+    autoCompactCooldownSeconds: 300,
+    truncateToolResults: false,
+  })
+  t.after(cleanup)
+
+  const big = "x".repeat(20_000)
+  const loopEvent = (): SessionContextEvent => {
+    const event = eventFor("ses_loop", big)
+    return {
+      ...event,
+      messages: [
+        ...event.messages,
+        { role: "assistant", content: [{ type: "tool-call", id: "a", name: "read", input: { filePath: "/repo/a.ts" } }] },
+        { role: "tool", content: [{ type: "tool-result", id: "a", name: "read", result: { type: "text", value: "ok" } }] },
+        { role: "assistant", content: [{ type: "tool-call", id: "b", name: "read", input: { filePath: "/repo/b.ts" } }] },
+        { role: "tool", content: [{ type: "tool-result", id: "b", name: "read", result: { type: "text", value: "ok" } }] },
+      ],
+    }
+  }
+
+  await host.contextHook(loopEvent())
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, [])
+
+  // Call 2 crosses the tool-only loop threshold (2), far below the 20-call fallback.
+  await host.contextHook(loopEvent())
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, ["ses_loop"])
+})
+
 test("does not request compaction when the setting is zero", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",

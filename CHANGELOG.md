@@ -4,6 +4,24 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.22 - 2026-12-24
+
+- **Earlier compaction for tool-only loops.** `autoCompactLoopAfterCalls`
+  (default 5) and `autoCompactLoopToolTurns` (default 5) lower the compaction
+  threshold when the trailing assistant turns are all tool calls with no text
+  (the SWA-557 signature: 426 tool-only turns, no task boundary). The auto
+  compaction log adds `trigger`, `toolOnlyTurns`, `attempts`, and the next
+  `cooldownSeconds`.
+- **Exponential retry backoff.** `autoCompactMaxCooldownSeconds` (default
+  3600) doubles the wait after each failed/unavailable attempt, capped; the
+  attempt counter resets when a request fits.
+- **Read-only tool arguments are never stubbed.** `stubOldToolInputs` skips
+  `read`, `shell`, `grep`, `glob`, `list`, `search`, `webfetch`, and similar
+  names so the model keeps which file/range it already inspected; large payload
+  tools such as `write` remain eligible. The default stays `false`.
+- **Validation.** 200 tests pass on Node 24.23.0 (typecheck clean); new
+  `test/loop.test.ts` and an auto-compact loop-threshold test fail on 0.2.21.
+
 ## 0.2.21 - 2026-12-24
 
 - **Automatic compaction failures respect the cooldown and surface clearly.**

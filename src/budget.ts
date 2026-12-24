@@ -1562,6 +1562,33 @@ function stubToolInput(value: unknown): boolean {
   return changed > 0
 }
 
+/**
+ * Read-only lookup tools carry the arguments that identify what was read or
+ * searched; stubbing them destroys the model's working memory (the 2026-12-24
+ * SWA-557 job looped re-reading eight files after its shell/read calls became
+ * `[omitted]`). Large payload tools such as `write` are the ones worth stubbing.
+ */
+const NON_STUB_TOOL_NAMES = new Set([
+  "read",
+  "read_many",
+  "shell",
+  "bash",
+  "exec",
+  "grep",
+  "glob",
+  "list",
+  "ls",
+  "search",
+  "webfetch",
+  "websearch",
+])
+
+function isNonStubTool(name: unknown): boolean {
+  if (typeof name !== "string") return false
+  const leaf = name.toLowerCase().split(/[./:]/).pop() ?? name.toLowerCase()
+  return NON_STUB_TOOL_NAMES.has(leaf)
+}
+
 function stubOldToolInputs(
   messages: readonly RequestMessage[],
   protectedFrom: number,
@@ -1579,6 +1606,7 @@ function stubOldToolInputs(
       if (!isRecord(part) || part.type !== "tool-call") continue
       const id = typeof part.id === "string" ? part.id : undefined
       if (!id || !ledger.has(id)) continue
+      if (isNonStubTool(part.name)) continue
       if (isToolCallProtected(typeof part.name === "string" ? part.name : "", part.input, input.protection, typeof part.namespace === "string" ? part.namespace : undefined)) continue
 
       const before = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
