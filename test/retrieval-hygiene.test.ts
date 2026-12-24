@@ -156,6 +156,28 @@ test("buildQuery ignores temporary screenshot and media paths", () => {
   assert.equal(query.terms.has("webm"), false)
 })
 
+test("meta-only user imperatives do not replace the task anchor", () => {
+  const messages: RequestMessage[] = [
+    userMessage("please resolve the conflicts in SWA-557 region stock review"),
+    {
+      role: "assistant",
+      content: [{
+        type: "text",
+        text: "Resolved the merge conflict in the checkout module and verified the regional stock checks.",
+      }],
+    },
+    userMessage("commit and push it"),
+  ]
+  for (let index = 0; index < 3; index += 1) {
+    messages.push(callMessage(`call-after-${index}`, "read", { path: `src/cart-${index}.ts` }))
+  }
+
+  const query = buildQuery(messages, indexToolCalls(messages))
+  assert.equal(query.gated, false)
+  assert.ok(query.terms.has("conflicts"))
+  assert.ok(query.terms.has("region") || query.terms.has("stock"))
+})
+
 test("system messages do not become retrieval terms or paths", () => {
   const messages: RequestMessage[] = [
     userMessage("fix order payment redirect"),

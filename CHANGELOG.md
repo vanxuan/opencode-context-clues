@@ -4,6 +4,23 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.23 - 2026-12-24
+
+- **2026-12-24 log analysis.** `magento:/tmp/context-clues.log` (6.86 MB,
+  2,680 records, 2,031 requests) is clean on 0.2.20/0.2.22: zero over-budget
+  requests, zero accounting mismatches, no warnings; the 0.2.22 session ran to
+  `241,701` tokens against a `241,808` ceiling with no rewriting needed.
+- **Meta-only user prompts became the retrieval anchor and gated retrieval.**
+  In `ses_d593feb9effeYZb9Bu1K444NRF`, "commit and push the changes" was the
+  newest user message; after meta stopwords only `changes` remained, yet it
+  was treated as a substantive anchor and replaced the earlier task prompt.
+  For two requests (`06:33:47Z` and `06:33:49Z`) every term it produced was
+  filtered and paths were empty, so retrieval was gated. Anchor eligibility
+  now applies the meta-stopword filter and requires at least two remaining
+  terms.
+- **Validation.** 201 tests pass on Node 24.23.0 (typecheck clean); the new
+  `retrieval-hygiene.test.ts` test fails on 0.2.22 and passes on 0.2.23.
+
 ## 0.2.22 - 2026-12-24
 
 - **Earlier compaction for tool-only loops.** `autoCompactLoopAfterCalls`

@@ -650,10 +650,18 @@ function isInstructionTemplate(message: RequestMessage): boolean {
   return bullets >= 3
 }
 
-function isSubstantiveUserMessage(message: RequestMessage): boolean {
-  return message.role === "user"
-    && !isInjectedMessage(message)
-    && substantiveTerms(messageText(message)).length >= MIN_SUBSTANTIVE_TERMS
+function isSubstantiveUserMessage(
+  message: RequestMessage,
+  metaStopwords: ReadonlySet<string>,
+): boolean {
+  if (message.role !== "user" || isInjectedMessage(message)) return false
+  // A user message made only of workflow/meta words ("commit and push it",
+  // "please push the branch") is a continuation, not the task anchor. On the
+  // 2026-12-24 Magento window it became the anchor and gated retrieval for two
+  // requests because the query filtered out every term it had.
+  const terms = substantiveTerms(messageText(message))
+    .filter((term) => !metaStopwords.has(term))
+  return terms.length >= MIN_SUBSTANTIVE_TERMS
 }
 
 /**
@@ -749,7 +757,7 @@ export function buildQuery(
   let templateAnchorIndex: number | undefined
   for (let index = contributing.length - 1; index >= 0; index -= 1) {
     const message = contributing[index]
-    if (!message || !isSubstantiveUserMessage(message)) continue
+    if (!message || !isSubstantiveUserMessage(message, metaStopwords)) continue
     if (isInstructionTemplate(message)) {
       if (templateAnchorIndex === undefined) templateAnchorIndex = index
       continue
