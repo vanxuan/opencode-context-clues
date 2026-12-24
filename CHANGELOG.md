@@ -4,6 +4,18 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.21 - 2026-12-24
+
+- **Automatic compaction failures respect the cooldown and surface clearly.**
+  A rejected `ctx.session.compact()` used to delete the timestamp and retry on
+  every over-budget call; an unavailable method logged debug on every call.
+  Attempts are now timestamped before the availability check and in-flight
+  call, failures log `auto-compact-failed` at warn once per cooldown, and an
+  unavailable host logs `auto-compact-unavailable` at warn once per cooldown
+  with a manual-compaction hint.
+- **Validation.** 195 tests pass on Node 24.23.0 (typecheck clean); the new
+  failure-cooldown test calls compact three times on 0.2.20 and once on 0.2.21.
+
 ## 0.2.20 - 2026-12-24
 
 - **Saturated sessions request host compaction instead of looping forever.**

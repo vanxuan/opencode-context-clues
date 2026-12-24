@@ -6,16 +6,34 @@ import { test } from "node:test"
 import plugin from "../src/index.js"
 import type { SessionContextEvent } from "../src/types.js"
 
+interface CompactBehavior {
+  readonly kind: "ok" | "fail" | "unavailable"
+}
+
 interface FakeHost {
   readonly contextHook: (event: SessionContextEvent) => Promise<void>
   readonly compactCalls: string[]
   dispose: () => Promise<void>
 }
 
-async function setupHost(options: Record<string, unknown>): Promise<{ host: FakeHost; cleanup: () => Promise<void> }> {
+async function setupHost(
+  options: Record<string, unknown>,
+  behavior: CompactBehavior = { kind: "ok" },
+): Promise<{ host: FakeHost; cleanup: () => Promise<void> }> {
   const canonical = mkdtempSync(join(tmpdir(), "context-clues-auto-compact-"))
   let contextHook: ((event: SessionContextEvent) => Promise<void>) | undefined
   const compactCalls: string[] = []
+  const compact = behavior.kind === "ok"
+    ? async (input: { sessionID: string }) => {
+        compactCalls.push(input.sessionID)
+        return {}
+      }
+    : behavior.kind === "fail"
+      ? async (input: { sessionID: string }) => {
+          compactCalls.push(input.sessionID)
+          throw new Error("compaction rejected")
+        }
+      : undefined
   const ctx = {
     options,
     location: { directory: canonical, project: { id: "project-test", canonical } },
@@ -28,10 +46,7 @@ async function setupHost(options: Record<string, unknown>): Promise<{ host: Fake
         contextHook = callback
         return { dispose: async () => {} }
       },
-      compact: async (input: { sessionID: string }) => {
-        compactCalls.push(input.sessionID)
-        return {}
-      },
+      ...(compact ? { compact } : {}),
     },
   }
   const cleanupRegistration = await (plugin.setup(ctx as never) as Promise<() => Promise<void>>)
@@ -89,7 +104,7 @@ test("requests host compaction after sustained over-budget calls and respects co
   assert.deepEqual(host.compactCalls, ["ses_auto"])
 })
 
-test("does not request compaction when the setting is zero or the host cannot compact", async (t) => {
+test("does not request compaction when the setting is zero", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",
     logLevel: "silent",
@@ -105,6 +120,46 @@ test("does not request compaction when the setting is zero or the host cannot co
 
   const big = "x".repeat(20_000)
   for (let index = 0; index < 5; index += 1) await host.contextHook(eventFor("ses_disabled", big))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, [])
+})
+
+test("honors the cooldown when a compaction request fails", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 1,
+    autoCompactAfterCalls: 2,
+    autoCompactCooldownSeconds: 300,
+    truncateToolResults: false,
+  }, { kind: "fail" })
+  t.after(cleanup)
+
+  const big = "x".repeat(20_000)
+  for (let index = 0; index < 6; index += 1) await host.contextHook(eventFor("ses_failing", big))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, ["ses_failing"])
+})
+
+test("degrades cleanly when the host cannot compact", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 1,
+    autoCompactAfterCalls: 2,
+    autoCompactCooldownSeconds: 300,
+    truncateToolResults: false,
+  }, { kind: "unavailable" })
+  t.after(cleanup)
+
+  const big = "x".repeat(20_000)
+  for (let index = 0; index < 6; index += 1) await host.contextHook(eventFor("ses_unavailable", big))
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.deepEqual(host.compactCalls, [])
 })

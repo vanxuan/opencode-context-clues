@@ -135,7 +135,7 @@ to 03:36 (actual prompt 209,175).
 | `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old tool results at or below `minToolResultTokens` are replaced header-only and committed, so their call inputs become eligible in the same pass. Off by default so `minToolResultTokens` keeps protecting small outputs. |
 | `stubOldToolInputs` | `false` | Last-resort pass: when still over budget, replace every old ledger-backed tool-call input value with `[omitted]` in one pass (top-level keys kept); protected calls, the protected tail, and calls without committed results are untouched. |
 | `autoCompactAfterCalls` | `20` | When an over-budget episode reaches this many consecutive calls, request host compaction via `ctx.session.compact()` and log an `auto-compact` record; `0` disables the request. |
-| `autoCompactCooldownSeconds` | `300` | Minimum seconds between automatic compaction requests for one session. |
+| `autoCompactCooldownSeconds` | `300` | Minimum seconds between automatic compaction attempts for one session; a rejected attempt or an unavailable `ctx.session.compact()` logs `auto-compact-failed`/`auto-compact-unavailable` and waits for the cooldown before retrying. |
 | `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, deduplication, small-result last-resort stubbing, and tool-input capping). |
 | `deduplicate` | `true` | Collapse later copies of an identical call to a pointer at the first output. |
 | `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |

@@ -612,10 +612,27 @@ export default Plugin.define({
           const last = autoCompactAt.get(event.sessionID) ?? 0
           const cooldownMs = options.autoCompactCooldownSeconds * 1000
           if (now - last >= cooldownMs) {
+            // Record the attempt before checking availability or awaiting the
+            // host, so an unavailable or failing compact() is retried at most
+            // once per cooldown instead of on every over-budget call.
+            autoCompactAt.set(event.sessionID, now)
+            const overSeconds = Math.max(0, Math.round((now - autoCompactState.since) / 1000))
             if (typeof ctx.session.compact !== "function") {
-              logger.debug("automatic compaction unavailable on this host", { sessionID: event.sessionID })
+              logger.warn("automatic compaction unavailable on this host", {
+                recordType: "auto-compact-unavailable",
+                sessionID: event.sessionID,
+                providerID: event.model.providerID,
+                modelID: event.model.id,
+                totalTokens,
+                ceiling,
+                excessTokens,
+                messages: event.messages.length,
+                overCalls: autoCompactState.calls,
+                overSeconds,
+                cooldownSeconds: options.autoCompactCooldownSeconds,
+                hint: "compact manually or start a new session",
+              })
             } else {
-              autoCompactAt.set(event.sessionID, now)
               logger.warn("requesting automatic compaction", {
                 recordType: "auto-compact",
                 sessionID: event.sessionID,
@@ -628,16 +645,19 @@ export default Plugin.define({
                 ledgerSize,
                 reapplied,
                 overCalls: autoCompactState.calls,
-                overSeconds: Math.max(0, Math.round((now - autoCompactState.since) / 1000)),
+                overSeconds,
                 cooldownSeconds: options.autoCompactCooldownSeconds,
               })
               // Fire and forget: the request must not wait on host compaction.
               void Promise.resolve()
                 .then(() => ctx.session.compact!({ sessionID: event.sessionID }))
                 .catch((error) => {
-                  autoCompactAt.delete(event.sessionID)
                   logger.warn("automatic compaction request failed", {
+                    recordType: "auto-compact-failed",
                     sessionID: event.sessionID,
+                    overCalls: autoCompactState.calls,
+                    overSeconds,
+                    cooldownSeconds: options.autoCompactCooldownSeconds,
                     error: String(error),
                   })
                 })
