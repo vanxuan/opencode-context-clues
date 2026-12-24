@@ -284,6 +284,21 @@ test("buildQuery drops slash-separated prose lists as paths", () => {
   assert.equal(query.terms.has("hide"), true)
 })
 
+test("buildQuery drops generic slash lists from compaction summaries", () => {
+  const query = buildQuery(
+    [userMessage(
+      "Cover backend/admin/CLI, template/JS/CSS/layout, CLI/cron/queue, Adminhtml/API/queue, "
+        + "REST/GraphQL/mobile, API/mobile/GraphQL/non-browser, and Northern/Southern/Central cookies. "
+        + "Real files: /var/www/html/magento/app/code/Magenest/PrismRealStock/Model/Validator.php",
+    )],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [
+    "/var/www/html/magento/app/code/Magenest/PrismRealStock/Model/Validator.php",
+  ])
+})
+
 test("buildQuery strips a host prefix from a container path reference", () => {
   const query = buildQuery(
     [userMessage("analyze /tmp/context-clues.log in container magento, same as magento:/tmp/context-clues.log")],

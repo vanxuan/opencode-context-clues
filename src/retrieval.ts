@@ -110,6 +110,26 @@ function isMediaPath(value: string): boolean {
 }
 
 /**
+ * Generic area/technology words that show up as slash-separated prose lists in
+ * compaction summaries ("CLI/cron/queue", "Adminhtml/API/queue",
+ * "REST/GraphQL/mobile", "template/JS/CSS/layout"). On the 2026-12-24 Magento
+ * window these occupied all eight query path slots. A list made entirely of
+ * these words is prose, not a directory.
+ */
+const PROSE_PATH_WORDS = new Set([
+  "backend", "frontend", "admin", "adminhtml", "cli", "cron", "queue",
+  "api", "rest", "graphql", "mobile", "web", "desktop", "tablet", "proxy",
+  "non-browser", "browser", "template", "templates", "js", "css", "layout",
+  "layouts", "html", "php", "integration", "unit", "e2e", "test", "tests",
+  "north", "south", "central", "northern", "southern", "eastern", "western",
+])
+
+function isGenericProseList(segments: readonly string[]): boolean {
+  return segments.length >= 2
+    && segments.every((segment) => PROSE_PATH_WORDS.has(segment.toLowerCase()))
+}
+
+/**
  * Broad candidate matcher: any multi-segment slash path, or a bare filename
  * with a known extension. Candidates are validated before they become boost
  * paths; text is sanitized whether or not the candidate is plausible.
@@ -360,6 +380,7 @@ function isPlausiblePath(value: string): boolean {
   if (!normalized.startsWith("/")) {
     if (segments.every((segment) => segment.length <= 1)) return false
     if (/\/etc$/i.test(normalized)) return false
+    if (isGenericProseList(segments)) return false
     if (!segments.some((segment) => /[A-Z_]/.test(segment) || /^\.[^/]+/.test(segment))) return false
   }
 

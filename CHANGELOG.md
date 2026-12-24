@@ -4,6 +4,26 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.24 - 2026-12-24
+
+- **2026-12-24 log analysis (0.2.22/0.2.23).** 0.2.22 validation succeeded:
+  auto-compaction fired at `09:36:47Z` with `trigger: "tool-only-loop"`,
+  `toolOnlyTurns: 75`, `overCalls: 5`, then host compaction reset messages
+  from 1,534 to 1. One retrieval defect remained in the post-compaction
+  session.
+- **Generic slash lists from compaction summaries filled the query paths.**
+  The compaction summary listed "backend/admin/CLI", "template/JS/CSS/layout",
+  "CLI/cron/queue", "Adminhtml/API/queue", "REST/GraphQL/mobile",
+  "API/mobile/GraphQL/non-browser", and "Northern/Southern/Central". They
+  passed the slash-prose filter because each list contains an uppercase or
+  dash segment; all 34 post-compaction requests spent 5 of 8 path slots on
+  them. `isGenericProseList` now rejects lists whose every segment is a
+  generic area/technology word (backend, admin, cli, cron, queue, api, rest,
+  graphql, mobile, template, js, css, layout, northern, southern, ...), while
+  keeping real module paths such as `Acfc/CrossDeliveryStore/...`.
+- **Validation.** 202 tests pass on Node 24.23.0 (typecheck clean); the new
+  `retrieval.test.ts` test fails on 0.2.23 and passes on 0.2.24.
+
 ## 0.2.23 - 2026-12-24
 
 - **2026-12-24 log analysis.** `magento:/tmp/context-clues.log` (6.86 MB,
