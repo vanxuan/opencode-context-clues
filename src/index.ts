@@ -232,6 +232,8 @@ export default Plugin.define({
     const ledgers = new Map<string, SessionLedger>()
     const hydrated = new Set<string>()
     const overEpisodes = new Map<string, OverEpisode>()
+    /** Last time an automatic compaction request was issued, per session. */
+    const autoCompactAt = new Map<string, number>()
     const ledgerStore = createLedgerStore(ctx.storage, logger)
     const retrievalStates = new Map<string, RetrievalState>()
     const retrievalHydrated = new Set<string>()
@@ -531,6 +533,7 @@ export default Plugin.define({
           25,
           { totalTokens, excessTokens },
         )
+        if (!overBudget) autoCompactAt.delete(event.sessionID)
         if (episode?.kind === "recovered") {
           logger.info("context back under the ceiling", {
             recordType: "recovered",
@@ -596,6 +599,51 @@ export default Plugin.define({
           if (ceilingKind === "hard" || longEpisode) logger.warn(message, overDetails)
           else logger.info(message, overDetails)
         }
+
+        const autoCompactState = overEpisodes.get(event.sessionID)
+        if (
+          options.mode === "enforce" &&
+          overBudget &&
+          options.autoCompactAfterCalls > 0 &&
+          autoCompactState !== undefined &&
+          autoCompactState.calls >= options.autoCompactAfterCalls
+        ) {
+          const now = Date.now()
+          const last = autoCompactAt.get(event.sessionID) ?? 0
+          const cooldownMs = options.autoCompactCooldownSeconds * 1000
+          if (now - last >= cooldownMs) {
+            if (typeof ctx.session.compact !== "function") {
+              logger.debug("automatic compaction unavailable on this host", { sessionID: event.sessionID })
+            } else {
+              autoCompactAt.set(event.sessionID, now)
+              logger.warn("requesting automatic compaction", {
+                recordType: "auto-compact",
+                sessionID: event.sessionID,
+                providerID: event.model.providerID,
+                modelID: event.model.id,
+                totalTokens,
+                ceiling,
+                excessTokens,
+                messages: event.messages.length,
+                ledgerSize,
+                reapplied,
+                overCalls: autoCompactState.calls,
+                overSeconds: Math.max(0, Math.round((now - autoCompactState.since) / 1000)),
+                cooldownSeconds: options.autoCompactCooldownSeconds,
+              })
+              // Fire and forget: the request must not wait on host compaction.
+              void Promise.resolve()
+                .then(() => ctx.session.compact!({ sessionID: event.sessionID }))
+                .catch((error) => {
+                  autoCompactAt.delete(event.sessionID)
+                  logger.warn("automatic compaction request failed", {
+                    sessionID: event.sessionID,
+                    error: String(error),
+                  })
+                })
+            }
+          }
+        }
       } catch (error) {
         // A context hook must never break a model call.
         logger.error("context budget hook failed", {
@@ -635,6 +683,8 @@ export default Plugin.define({
       maxToolInputTokens: options.maxToolInputTokens,
       stubOldToolInputs: options.stubOldToolInputs,
       smallResultLastResort: options.smallResultLastResort,
+      autoCompactAfterCalls: options.autoCompactAfterCalls,
+      autoCompactCooldownSeconds: options.autoCompactCooldownSeconds,
       truncateToolResults: options.truncateToolResults,
       deduplicate: options.deduplicate,
       dedupeTools: options.dedupeTools,
@@ -673,6 +723,7 @@ export default Plugin.define({
       ledgers.clear()
       hydrated.clear()
       overEpisodes.clear()
+      autoCompactAt.clear()
       retrievalStates.clear()
       retrievalHydrated.clear()
       for (const registration of registrations.reverse()) {

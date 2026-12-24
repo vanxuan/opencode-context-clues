@@ -133,7 +133,9 @@ to 03:36 (actual prompt 209,175).
 | `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; deficit-aware shaving below the cap only runs when capping the eligible tail can actually bring the request under budget, otherwise results above the cap are trimmed to it and smaller fresh results are left intact. `0` disables the pass. |
 | `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. `0` disables the pass. |
 | `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old tool results at or below `minToolResultTokens` are replaced header-only and committed, so their call inputs become eligible in the same pass. Off by default so `minToolResultTokens` keeps protecting small outputs. |
-| `stubOldToolInputs` | `false` | Last-resort pass: when still over budget, replace every old ledger-backed tool-call input value with a compact marker in one pass (top-level keys kept); protected calls, the protected tail, and calls without committed results are untouched. |
+| `stubOldToolInputs` | `false` | Last-resort pass: when still over budget, replace every old ledger-backed tool-call input value with `[omitted]` in one pass (top-level keys kept); protected calls, the protected tail, and calls without committed results are untouched. |
+| `autoCompactAfterCalls` | `20` | When an over-budget episode reaches this many consecutive calls, request host compaction via `ctx.session.compact()` and log an `auto-compact` record; `0` disables the request. |
+| `autoCompactCooldownSeconds` | `300` | Minimum seconds between automatic compaction requests for one session. |
 | `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, deduplication, small-result last-resort stubbing, and tool-input capping). |
 | `deduplicate` | `true` | Collapse later copies of an identical call to a pointer at the first output. |
 | `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |
@@ -257,7 +259,7 @@ riding the ceiling. Routing metadata is kept without blocking the trim: an
 `itemId`, a `reasoningField`, an empty `signature`, and
 `reasoningEncryptedContent: null` carry no payload of their own. Metadata that
 can replay the reasoning text (`reasoningDetails`) or any unrecognized key is
-left alone. `smallResultLastResort` then sweeps old results at or below
+left alone. `stubOldToolInputs` markers use `[omitted]` rather than a bare `...` so models cannot copy them as literal arguments (0.2.20). `autoCompactAfterCalls` (default 20, cooldown `autoCompactCooldownSeconds` default 300) asks the host to compact once an over-budget episode passes the threshold, breaking saturated sessions that never reach a task boundary. `smallResultLastResort` then sweeps old results at or below
 `minToolResultTokens`: the normal sweep skips them so an ordinary overflow
 does not sacrifice small outputs, but a saturated session that has already
 stubbed every larger eligible result can still carry hundreds of them. The

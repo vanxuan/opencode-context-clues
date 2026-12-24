@@ -88,7 +88,7 @@ test("stubOldToolInputs stubs every eligible old tool-call input in one pass and
     .filter((part) => (part as { type?: string }).type === "tool-call") as Array<{ id: string; input: Record<string, unknown> }>
   assert.equal(calls.length, 40)
   assert.ok(calls.every((call) => typeof call.id === "string"))
-  const stubbed = calls.filter((call) => call.input?.filePath === "...")
+  const stubbed = calls.filter((call) => call.input?.filePath === "[omitted]")
   assert.ok(stubbed.length >= 35)
 })
 
@@ -147,7 +147,7 @@ test("stubOldToolInputs skips protected tail, uncommitted calls, protected calls
     protection: { tools: ["skill"], files: [] },
   })
   const parts = messages[1]?.content as Array<{ id: string; input: Record<string, unknown> }>
-  assert.equal(parts.find((part) => part.id === "old-committed")?.input?.content, "...")
+  assert.equal(parts.find((part) => part.id === "old-committed")?.input?.content, "[omitted]")
   assert.ok(String(parts.find((part) => part.id === "old-uncommitted")?.input?.content).length >= 128)
   assert.ok(String(parts.find((part) => part.id === "old-protected")?.input?.content).length >= 128)
   assert.equal(parts.find((part) => part.id === "old-tiny")?.input?.command, "ls")

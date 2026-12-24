@@ -1550,8 +1550,11 @@ function stubToolInput(value: unknown): boolean {
     if (item === null || item === undefined || typeof item === "boolean" || typeof item === "number") {
       continue
     }
-    const marker = typeof item === "string" ? "..." : null
-    if (typeof item === "string" && item === "...") continue
+    // A bare "..." is copyable as a literal tool argument (the 2026-12-24
+    // SWA-557 job sent 53 `command: "..."` / `workdir: "..."` calls); the
+    // bracketed marker is not a plausible argument.
+    const marker = typeof item === "string" ? "[omitted]" : null
+    if (typeof item === "string" && item === "[omitted]") continue
     if (item === null) continue
     value[key] = marker
     changed += 1

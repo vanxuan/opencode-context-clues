@@ -1,0 +1,110 @@
+import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { test } from "node:test"
+import plugin from "../src/index.js"
+import type { SessionContextEvent } from "../src/types.js"
+
+interface FakeHost {
+  readonly contextHook: (event: SessionContextEvent) => Promise<void>
+  readonly compactCalls: string[]
+  dispose: () => Promise<void>
+}
+
+async function setupHost(options: Record<string, unknown>): Promise<{ host: FakeHost; cleanup: () => Promise<void> }> {
+  const canonical = mkdtempSync(join(tmpdir(), "context-clues-auto-compact-"))
+  let contextHook: ((event: SessionContextEvent) => Promise<void>) | undefined
+  const compactCalls: string[] = []
+  const ctx = {
+    options,
+    location: { directory: canonical, project: { id: "project-test", canonical } },
+    model: {
+      list: async () => ({ data: [{ providerID: "prov", id: "model-a", limit: { input: 200_000 } }] }),
+    },
+    session: {
+      hook: async (name: string, callback: (event: SessionContextEvent) => Promise<void>) => {
+        assert.equal(name, "context")
+        contextHook = callback
+        return { dispose: async () => {} }
+      },
+      compact: async (input: { sessionID: string }) => {
+        compactCalls.push(input.sessionID)
+        return {}
+      },
+    },
+  }
+  const cleanupRegistration = await (plugin.setup(ctx as never) as Promise<() => Promise<void>>)
+  assert.ok(contextHook)
+  return {
+    host: { contextHook: contextHook!, compactCalls, dispose: cleanupRegistration },
+    cleanup: async () => {
+      await cleanupRegistration()
+      rmSync(canonical, { recursive: true, force: true })
+    },
+  }
+}
+
+function eventFor(sessionID: string, text: string): SessionContextEvent {
+  return {
+    sessionID,
+    agent: "build",
+    model: { providerID: "prov", id: "model-a" },
+    system: [],
+    messages: [{ role: "user", content: [{ type: "text", text }] }],
+    tools: {},
+    options: {},
+  }
+}
+
+test("requests host compaction after sustained over-budget calls and respects cooldown", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 1,
+    autoCompactAfterCalls: 3,
+    autoCompactCooldownSeconds: 300,
+    truncateToolResults: false,
+  })
+  t.after(cleanup)
+
+  const big = "x".repeat(20_000)
+  // Calls 1 and 2 open and extend the episode without compacting.
+  await host.contextHook(eventFor("ses_auto", big))
+  await host.contextHook(eventFor("ses_auto", big))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, [])
+
+  // Call 3 crosses the threshold and asks once.
+  await host.contextHook(eventFor("ses_auto", big))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, ["ses_auto"])
+
+  // Call 4 is still inside the cooldown, so it does not ask again.
+  await host.contextHook(eventFor("ses_auto", big))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, ["ses_auto"])
+})
+
+test("does not request compaction when the setting is zero or the host cannot compact", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 1,
+    autoCompactAfterCalls: 0,
+    autoCompactCooldownSeconds: 0,
+    truncateToolResults: false,
+  })
+  t.after(cleanup)
+
+  const big = "x".repeat(20_000)
+  for (let index = 0; index < 5; index += 1) await host.contextHook(eventFor("ses_disabled", big))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, [])
+})

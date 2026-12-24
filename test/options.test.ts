@@ -71,6 +71,8 @@ test("parseOptions keeps valid values", () => {
     maxToolInputTokens: 2_000,
     stubOldToolInputs: false,
     smallResultLastResort: true,
+    autoCompactAfterCalls: 20,
+    autoCompactCooldownSeconds: 300,
     truncateToolResults: false,
     deduplicate: false,
     dedupeTools: ["read", "glob"],
@@ -148,6 +150,8 @@ test("parseOptions falls back field by field on invalid values", () => {
   assert.equal(parsed.maxRecentToolResultTokens, DEFAULT_OPTIONS.maxRecentToolResultTokens)
   assert.equal(parsed.maxToolInputTokens, DEFAULT_OPTIONS.maxToolInputTokens)
   assert.equal(parsed.smallResultLastResort, DEFAULT_OPTIONS.smallResultLastResort)
+  assert.equal(parsed.autoCompactAfterCalls, DEFAULT_OPTIONS.autoCompactAfterCalls)
+  assert.equal(parsed.autoCompactCooldownSeconds, DEFAULT_OPTIONS.autoCompactCooldownSeconds)
   assert.equal(parsed.truncateToolResults, DEFAULT_OPTIONS.truncateToolResults)
   assert.equal(parsed.deduplicate, DEFAULT_OPTIONS.deduplicate)
   assert.deepEqual(parsed.dedupeTools, DEFAULT_OPTIONS.dedupeTools)
@@ -203,6 +207,12 @@ test("parseOptions accepts every mode and bounds numeric fields", () => {
   assert.equal(parseOptions({ truncateHeadroomTokens: 2_000_001 }).truncateHeadroomTokens, DEFAULT_OPTIONS.truncateHeadroomTokens)
   assert.equal(parseOptions({ maxRecentToolResultTokens: 0 }).maxRecentToolResultTokens, 0)
   assert.equal(parseOptions({ maxRecentToolResultTokens: 2_000_000 }).maxRecentToolResultTokens, 2_000_000)
+  assert.equal(parseOptions({ autoCompactAfterCalls: 0 }).autoCompactAfterCalls, 0)
+  assert.equal(parseOptions({ autoCompactAfterCalls: 10_000 }).autoCompactAfterCalls, 10_000)
+  assert.equal(parseOptions({ autoCompactAfterCalls: 10_001 }).autoCompactAfterCalls, DEFAULT_OPTIONS.autoCompactAfterCalls)
+  assert.equal(parseOptions({ autoCompactCooldownSeconds: 0 }).autoCompactCooldownSeconds, 0)
+  assert.equal(parseOptions({ autoCompactCooldownSeconds: 86_400 }).autoCompactCooldownSeconds, 86_400)
+  assert.equal(parseOptions({ autoCompactCooldownSeconds: 86_401 }).autoCompactCooldownSeconds, DEFAULT_OPTIONS.autoCompactCooldownSeconds)
   assert.equal(parseOptions({ logMaxBytes: 0 }).logMaxBytes, 0)
   assert.equal(parseOptions({ keepRecentMessages: 1_000 }).keepRecentMessages, 1_000)
   assert.equal(parseOptions({ keepRecentMessages: 1_001 }).keepRecentMessages, DEFAULT_OPTIONS.keepRecentMessages)
@@ -228,6 +238,12 @@ test("parseOptions omits empty optional fields", () => {
 test("parseOptions ignores the removed settingsFile option", () => {
   const parsed = parseOptions({ settingsFile: ".opencode/context-clues.json" })
   assert.equal("settingsFile" in parsed, false)
+})
+
+test("parseOptions keeps automatic compaction settings", () => {
+  const parsed = parseOptions({ autoCompactAfterCalls: 5, autoCompactCooldownSeconds: 0 })
+  assert.equal(parsed.autoCompactAfterCalls, 5)
+  assert.equal(parsed.autoCompactCooldownSeconds, 0)
 })
 
 test("resolveCeiling subtracts softSafetyTokens only from the soft bound", () => {

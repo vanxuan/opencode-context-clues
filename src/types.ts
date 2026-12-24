@@ -101,6 +101,16 @@ export interface Options {
    * default so `minToolResultTokens` keeps protecting small outputs.
    */
   readonly smallResultLastResort: boolean
+  /**
+   * Request host compaction once an over-budget episode reaches this many
+   * consecutive calls. A saturated session can sit above the ceiling for
+   * hundreds of calls with no task boundary for the host to compact at (the
+   * 2026-12-24 SWA-557 job ran 425 calls over budget); asking the host to
+   * compact breaks that loop. `0` disables the request.
+   */
+  readonly autoCompactAfterCalls: number
+  /** Minimum seconds between automatic compaction requests for one session. */
+  readonly autoCompactCooldownSeconds: number
   /** Master switch for request rewriting: size truncation and deduplication. */
   readonly truncateToolResults: boolean
   /** Collapse repeated calls with identical arguments and output to a pointer at the first output. */
@@ -284,5 +294,7 @@ export interface PluginContext {
       callback: (event: SessionContextEvent) => void | Promise<void>,
       options?: { readonly providerID?: string },
     ): Promise<Registration>
+    /** Queue host compaction for a session; may be absent on older hosts. */
+    compact?(input: { readonly sessionID: string }): Promise<unknown>
   }
 }

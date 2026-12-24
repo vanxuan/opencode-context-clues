@@ -36,6 +36,8 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   maxToolInputTokens: 0,
   stubOldToolInputs: false,
   smallResultLastResort: false,
+  autoCompactAfterCalls: 20,
+  autoCompactCooldownSeconds: 300,
   truncateToolResults: true,
   deduplicate: true,
   dedupeTools: DEFAULT_DEDUPE_TOOLS,
@@ -215,6 +217,18 @@ export function parseOptions(raw: unknown): Options {
     smallResultLastResort: boolean(
       input.smallResultLastResort,
       DEFAULT_OPTIONS.smallResultLastResort,
+    ),
+    autoCompactAfterCalls: integer(
+      input.autoCompactAfterCalls,
+      DEFAULT_OPTIONS.autoCompactAfterCalls,
+      0,
+      10_000,
+    ),
+    autoCompactCooldownSeconds: integer(
+      input.autoCompactCooldownSeconds,
+      DEFAULT_OPTIONS.autoCompactCooldownSeconds,
+      0,
+      86_400,
     ),
     truncateToolResults: boolean(input.truncateToolResults, DEFAULT_OPTIONS.truncateToolResults),
     deduplicate: boolean(input.deduplicate, DEFAULT_OPTIONS.deduplicate),

@@ -4,6 +4,26 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.20 - 2026-12-24
+
+- **Saturated sessions request host compaction instead of looping forever.**
+  The killed SWA-557 job (`ses_d62d87d1effeL4aKsRiu7bZa9c`) started from a
+  1,435-entry ledger and 290,302 post-rewrite tokens against a 220,466 budget,
+  then ran **425 consecutive over-budget calls over 52 minutes** with zero
+  assistant text and zero task boundaries, so the host never compacted. Every
+  turn re-read the same files and grew placeholders (164,707) and envelope
+  (169,261). `autoCompactAfterCalls` (default 20; `0` disables) and
+  `autoCompactCooldownSeconds` (default 300) now call `ctx.session.compact()`
+  (fire-and-forget, only on hosts that expose it) once an over-budget episode
+  reaches the threshold, logging `auto-compact` and repeating at most once per
+  cooldown. The state resets when the request fits.
+- **Old tool-call stubs are no longer a bare `...`.** 53 calls in that job had
+  literal `command: "..."` / `workdir: "..."` (or `/...` paths) copied from the
+  `stubOldToolInputs` marker. The stub now writes `[omitted]`.
+- **Validation.** `npm run check` passes with 193 tests on Node 24.23.0
+  (typecheck clean); new `test/auto-compact.test.ts` covers the threshold,
+  cooldown, and disabled path and fails on 0.2.19.
+
 ## 0.2.19 - 2026-12-24
 
 - **2026-12-24 Magento log analysis.** `magento:/tmp/context-clues.log`
