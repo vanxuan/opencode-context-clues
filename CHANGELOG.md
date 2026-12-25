@@ -4,6 +4,41 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.3.0 - 2026-12-25
+
+- **Coordinated enforce-mode redesign: hysteresis watermark, adaptive
+  compaction controller, and utility-based eviction.**
+  - Hysteresis watermark + bounded burst (`src/watermark.ts`): in
+    `softCeilingMode: "enforce"` the soft message budget gets a high-water
+    mark `soft + min(softBurstRatio * soft, softBurstTokens)` capped by the
+    hard ceiling and a low-water batch target `soft - headroom`. Requests
+    between watermarks are left untouched; crossing high water runs one
+    trimming batch with every pass aimed at low water. New options
+    `softBurstRatio` (default `0.10`) and `softBurstTokens` (default
+    `25000`); `0` keeps strict behavior at the soft ceiling. Logs include a
+    `watermark` block.
+  - Adaptive compaction controller (`src/controller.ts`): per-session EWMA
+    token-growth forecast (`requestsToCeiling`), loop/repetition score from
+    trailing tool-only turns and recent repeated tool-call signatures, trim
+    urgency, and AIMD-style outcome feedback on the effective pressure-call
+    threshold. Successful compaction raises `thresholdScale` by 0.1;
+    failure, unavailable hosts, and timeouts lower it; pressure clearing
+    decays it toward 1. New `autoCompactForecastCalls` option (default `5`,
+    `0` disables) and `growth-forecast` trigger; logs include an `adaptive`
+    block.
+  - Utility-based eviction (`src/utility.ts`): old tool results are ranked
+    by recency, path frequency, active-path pinning (protected tail plus
+    recent mutating calls), task-term overlap, superseded reads, and
+    near-duplicate penalties, then evicted lowest-utility first. A bottom-k
+    MinHash sketch over word shingles collapses older near-duplicate outputs
+    into pointers at the newest similar call, persisted in the ledger as
+    `kind: "duplicate"`. New `utilityEviction` option (default `true`),
+    `nearDuplicated` log count, and protected/ledger entries stay intact.
+- Advisory mode remains the default and unchanged for soft-ceiling behavior;
+  live configurations were not switched. Validation: 231 tests pass on Node
+  24.23.0, typecheck clean; new watermark, controller, and utility tests plus
+  fake-host enforce/advisory replay.
+
 ## 0.2.30 - 2026-12-25
 
 - **Default `softCeiling` raised to `250000`.** `DEFAULT_OPTIONS.softCeiling`

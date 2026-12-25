@@ -19,6 +19,8 @@ test("parseOptions keeps valid values", () => {
     outputReserve: 8_000,
     safetyTokens: 4_000,
     softSafetyTokens: 0,
+    softBurstRatio: 0.25,
+    softBurstTokens: 1_234,
     keepRecentMessages: 4,
     keepRecentTokens: 45_000,
     minToolResultTokens: 100,
@@ -30,7 +32,9 @@ test("parseOptions keeps valid values", () => {
     maxToolInputTokens: 2_000,
     stubOldToolInputs: false,
     smallResultLastResort: true,
+    autoCompactForecastCalls: 7,
     truncateToolResults: false,
+    utilityEviction: false,
     deduplicate: false,
     dedupeTools: [" read ", "", "read", "glob"],
     protectedTools: ["task", 5, "skill"],
@@ -62,6 +66,8 @@ test("parseOptions keeps valid values", () => {
     outputReserve: 8_000,
     safetyTokens: 4_000,
     softSafetyTokens: 0,
+    softBurstRatio: 0.25,
+    softBurstTokens: 1_234,
     keepRecentMessages: 4,
     keepRecentTokens: 45_000,
     minToolResultTokens: 100,
@@ -76,9 +82,11 @@ test("parseOptions keeps valid values", () => {
     autoCompactAfterCalls: 20,
     autoCompactLoopAfterCalls: 5,
     autoCompactLoopToolTurns: 5,
+    autoCompactForecastCalls: 7,
     autoCompactCooldownSeconds: 300,
     autoCompactMaxCooldownSeconds: 3600,
     truncateToolResults: false,
+    utilityEviction: false,
     deduplicate: false,
     dedupeTools: ["read", "glob"],
     protectedTools: ["task", "skill"],
@@ -198,6 +206,13 @@ test("parseOptions defaults retrieval to shadow", () => {
 test("parseOptions defaults softCeiling to 250000", () => {
   assert.equal(DEFAULT_OPTIONS.softCeiling, 250_000)
   assert.equal(parseOptions({}).softCeiling, 250_000)
+})
+
+test("parseOptions defaults enforce algorithms", () => {
+  assert.equal(DEFAULT_OPTIONS.softBurstRatio, 0.1)
+  assert.equal(DEFAULT_OPTIONS.softBurstTokens, 25_000)
+  assert.equal(DEFAULT_OPTIONS.autoCompactForecastCalls, 5)
+  assert.equal(DEFAULT_OPTIONS.utilityEviction, true)
 })
 
 test("parseOptions accepts every mode and bounds numeric fields", () => {

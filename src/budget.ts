@@ -1,5 +1,12 @@
 import { getFilePaths, isToolCallProtected, matchesToolName, stableSignature } from "./protect.js"
 import type { LedgerRewrite } from "./ledger.js"
+import {
+  analyzeUtility,
+  collectUtilityMetadata,
+  rankByUtility,
+  type UtilityAnalysis,
+  type UtilityCandidate,
+} from "./utility.js"
 import type {
   ProtectionRules,
   ReasoningTrimMode,
@@ -11,7 +18,17 @@ import type {
 
 export interface FitContextInput {
   readonly messages: readonly RequestMessage[]
+  /**
+   * Trigger budget for the message estimate. In enforce mode the index passes
+   * the high-water mark (soft ceiling plus bounded burst); crossing it starts
+   * one trim batch aimed at `targetTokens`.
+   */
   readonly availableTokens: number
+  /**
+   * Batch target after trimming starts. Defaults to
+   * `availableTokens - headroom` so direct callers keep the old behavior.
+   */
+  readonly targetTokens?: number
   readonly keepRecentMessages: number
   /**
    * Token budget for the protected tail. `0` keeps the count-only behavior;
@@ -67,6 +84,11 @@ export interface FitContextInput {
   /** Tool names or globs eligible for deduplication. */
   readonly dedupeTools?: readonly string[]
   /**
+   * Use utility-ranked eviction and near-duplicate collapsing. Opt-in at this
+   * layer so direct budget callers keep oldest-first unless they ask for it.
+   */
+  readonly utilityEviction?: boolean
+  /**
    * Session ledger of committed rewrites. Entries are re-applied verbatim and
    * new rewrites are appended; the set never shrinks except on compaction.
    */
@@ -86,6 +108,8 @@ export interface FitContextResult {
   readonly headroomTokens: number
   readonly truncated: number
   readonly deduplicated: number
+  /** Older near-duplicate outputs collapsed into pointers by utility eviction. */
+  readonly nearDuplicated: number
   /** Old reasoning parts replaced with a marker on this request. */
   readonly reasoningTrimmed: number
   /** Old reasoning parts the last-resort pass could safely replace. */
@@ -1191,6 +1215,7 @@ function capRecentResults(
   protectedFrom: number,
   input: FitContextInput,
   currentTokens: number,
+  targetTokens: number,
 ): { count: number; saved: number } {
   const cap = Math.max(0, Math.floor(input.maxRecentToolResultTokens ?? 0))
   if (cap <= 0) return { count: 0, saved: 0 }
@@ -1230,12 +1255,12 @@ function capRecentResults(
 
   if (candidates.length === 0) return { count: 0, saved: 0 }
 
-  const canFit = maxSaved >= currentTokens - input.availableTokens
+  const canFit = maxSaved >= currentTokens - targetTokens
   let count = 0
   let saved = 0
 
   outer: for (const candidate of candidates) {
-    const remaining = currentTokens - saved - input.availableTokens
+    const remaining = currentTokens - saved - targetTokens
     if (remaining <= 0) break
     const { part, oldTokens } = candidate
 
@@ -1270,6 +1295,14 @@ const DUPLICATE_PREFIX = "[context-clues] Duplicate"
 
 function duplicatePlaceholder(part: ToolResultPart, originalTokens: number): string {
   return `${DUPLICATE_PREFIX} ${part.name} call; identical output kept earlier (~${originalTokens} tokens).`
+}
+
+function nearDuplicatePlaceholder(
+  part: ToolResultPart,
+  originalTokens: number,
+  keepId: string,
+): string {
+  return `${DUPLICATE_PREFIX} ${part.name} call; similar output kept in call ${keepId} (~${originalTokens} tokens).`
 }
 
 function notifyRewrite(
@@ -1458,6 +1491,7 @@ function shrinkCommittedResults(
   protectedFrom: number,
   input: FitContextInput,
   currentTokens: number,
+  targetTokens: number,
 ): { count: number; saved: number } {
   const ledger = input.ledger
   if (!ledger || ledger.size === 0) return { count: 0, saved: 0 }
@@ -1471,7 +1505,7 @@ function shrinkCommittedResults(
     if (!message) continue
 
     for (const part of partsOf(message.content)) {
-      if (currentTokens - saved <= input.availableTokens) break outer
+      if (currentTokens - saved <= targetTokens) break outer
       if (!isToolResultPart(part)) continue
 
       const rewrite = ledger.get(part.id)
@@ -1781,6 +1815,80 @@ function remainingOldResultSavings(
   return saved
 }
 
+interface EvictionCandidate extends UtilityCandidate {
+  readonly part: ToolResultPart
+  /** False for protected-tail and protected-tool results kept as representatives. */
+  readonly evictable: boolean
+}
+
+function buildUtilityCandidates(
+  messages: readonly RequestMessage[],
+  protectedFrom: number,
+  input: FitContextInput,
+): EvictionCandidate[] {
+  const metadata = collectUtilityMetadata(messages, input.toolCalls)
+  const candidates: EvictionCandidate[] = []
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+    for (const part of partsOf(message.content)) {
+      if (!isToolResultPart(part)) continue
+      if (input.ledger?.has(part.id)) continue
+      const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
+      if (oldTokens <= input.minToolResultTokens) continue
+      const meta = metadata.get(part.id)
+      candidates.push({
+        id: part.id,
+        index: meta?.index ?? index,
+        partIndex: meta?.partIndex ?? 0,
+        name: part.name,
+        paths: meta?.paths ?? [],
+        tokens: oldTokens,
+        text: textOf(part.result.value),
+        part,
+        evictable: index < protectedFrom && !isProtected(part, input),
+      })
+    }
+  }
+  return candidates
+}
+
+function collapseNearDuplicates(
+  input: FitContextInput,
+  candidates: readonly EvictionCandidate[],
+  analysis: UtilityAnalysis,
+): { count: number; saved: number } {
+  if (analysis.nearDuplicateOf.size === 0) return { count: 0, saved: 0 }
+  const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]))
+  let count = 0
+  let saved = 0
+
+  for (const [olderId, keepId] of analysis.nearDuplicateOf) {
+    const candidate = byId.get(olderId)
+    if (!candidate) continue
+    if (!candidate.evictable) continue
+    if (input.ledger?.has(candidate.id)) continue
+    const oldTokens = estimateTokens(
+      candidate.part.result,
+      input.charsPerToken,
+      input.denseCharsPerToken,
+    )
+    if (oldTokens <= input.minToolResultTokens) continue
+    const text = nearDuplicatePlaceholder(candidate.part, oldTokens, keepId)
+    const replacement = replacementResult(candidate.part.result, text)
+    const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
+    if (newTokens >= oldTokens) continue
+
+    notifyRewrite(input, candidate.part, textOf(candidate.part.result.value), "duplicate")
+    candidate.part.result = replacement
+    input.ledger?.set(candidate.id, { kind: "duplicate", text })
+    count += 1
+    saved += oldTokens - newTokens
+  }
+
+  return { count, saved }
+}
+
 /**
  * Tighten the outgoing message list in place: restore committed rewrites,
  * collapse identical calls, then truncate old tool results, until the estimate
@@ -1808,10 +1916,20 @@ export function fitContext(input: FitContextInput): FitContextResult {
     Math.floor(headroomMax),
     Math.max(0, Math.floor(input.availableTokens * headroomRatio)),
   )
-  const truncateTo = Math.max(0, input.availableTokens - headroom)
+  const defaultTarget = Math.max(0, input.availableTokens - headroom)
+  const truncateTo = input.targetTokens !== undefined
+    ? Math.max(0, Math.floor(input.targetTokens))
+    : defaultTarget
+  // Direct callers keep the historical two-stage behavior: old tool results
+  // trim with headroom, while later passes only run if the request is still
+  // over `availableTokens`. A watermark batch instead aims every pass at the
+  // explicit `targetTokens` (low water), so one crossing pays for the whole
+  // batch instead of triggering a pass on each subsequent call.
+  const secondaryLimit = input.targetTokens !== undefined ? truncateTo : input.availableTokens
   let currentTokens = beforeTokens
   let truncated = 0
   let deduplicated = 0
+  let nearDuplicated = 0
   let reasoningTrimmed = 0
   let reasoningEligible = 0
   let reasoningNoGain = 0
@@ -1836,11 +1954,24 @@ export function fitContext(input: FitContextInput): FitContextResult {
         currentTokens -= collapsed.saved
       }
 
+      let utilityCandidates: EvictionCandidate[] | undefined
+      let utilityAnalysis: UtilityAnalysis | undefined
+      if (input.utilityEviction === true && currentTokens > secondaryLimit) {
+        const candidates = buildUtilityCandidates(messages, protectedFrom, input)
+        if (candidates.length >= 2) {
+          utilityCandidates = candidates
+          utilityAnalysis = analyzeUtility({ messages, protectedFrom, candidates })
+          const collapsed = collapseNearDuplicates(input, candidates, utilityAnalysis)
+          nearDuplicated = collapsed.count
+          currentTokens -= collapsed.saved
+        }
+      }
+
       let reasoningWasTrimmed = false
       if (
-        currentTokens > input.availableTokens
+        currentTokens > secondaryLimit
         && input.trimReasoning === "last-resort"
-        && currentTokens - remainingOldResultSavings(messages, protectedFrom, input) > input.availableTokens
+        && currentTokens - remainingOldResultSavings(messages, protectedFrom, input) > secondaryLimit
       ) {
         const trimmed = trimOldReasoning(messages, protectedFrom, input)
         reasoningTrimmed = trimmed.count
@@ -1852,14 +1983,13 @@ export function fitContext(input: FitContextInput): FitContextResult {
         reasoningWasTrimmed = true
       }
 
-      if (currentTokens > input.availableTokens) {
-        outer: for (let index = 0; index < protectedFrom; index += 1) {
-          const message = messages[index]
-          if (!message) continue
-
-          for (const part of partsOf(message.content)) {
-            if (currentTokens <= truncateTo) break outer
-            if (!isToolResultPart(part)) continue
+      if (currentTokens > secondaryLimit) {
+        if (utilityCandidates && utilityAnalysis && utilityCandidates.length > 0) {
+          const ordered = rankByUtility(utilityCandidates, utilityAnalysis)
+          for (const candidate of ordered) {
+            if (currentTokens <= truncateTo) break
+            if (!candidate.evictable) continue
+            const part = candidate.part
             if (input.ledger?.has(part.id)) continue
             if (isProtected(part, input)) continue
 
@@ -1877,15 +2007,51 @@ export function fitContext(input: FitContextInput): FitContextResult {
             currentTokens = currentTokens - oldTokens + newTokens
             truncated += 1
           }
+        } else {
+          outer: for (let index = 0; index < protectedFrom; index += 1) {
+            const message = messages[index]
+            if (!message) continue
+
+            for (const part of partsOf(message.content)) {
+              if (currentTokens <= truncateTo) break outer
+              if (!isToolResultPart(part)) continue
+              if (input.ledger?.has(part.id)) continue
+              if (isProtected(part, input)) continue
+
+              const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
+              if (oldTokens <= input.minToolResultTokens) continue
+
+              const text = placeholderFor(part, oldTokens, input)
+              const replacement = replacementResult(part.result, text)
+              const newTokens = estimateTokens(replacement, input.charsPerToken, input.denseCharsPerToken)
+              if (newTokens >= oldTokens) continue
+
+              notifyRewrite(input, part, textOf(part.result.value), "truncated")
+              part.result = replacement
+              input.ledger?.set(part.id, { kind: "truncated", text })
+              currentTokens = currentTokens - oldTokens + newTokens
+              truncated += 1
+            }
+          }
         }
 
-        if (currentTokens > input.availableTokens) {
-          const shrunk = shrinkCommittedResults(messages, protectedFrom, input, currentTokens)
+        if (currentTokens > truncateTo) {
+          const shrunk = shrinkCommittedResults(
+            messages,
+            protectedFrom,
+            input,
+            currentTokens,
+            secondaryLimit,
+          )
           reshrunk = shrunk.count
           currentTokens -= shrunk.saved
         }
 
-        if (!reasoningWasTrimmed && currentTokens > input.availableTokens && input.trimReasoning === "last-resort") {
+        if (
+          !reasoningWasTrimmed &&
+          currentTokens > secondaryLimit &&
+          input.trimReasoning === "last-resort"
+        ) {
           const trimmed = trimOldReasoning(messages, protectedFrom, input)
           reasoningTrimmed = trimmed.count
           reasoningEligible = trimmed.eligible
@@ -1895,26 +2061,32 @@ export function fitContext(input: FitContextInput): FitContextResult {
           currentTokens -= trimmed.saved
         }
 
-        if (currentTokens > input.availableTokens && input.smallResultLastResort === true) {
+        if (currentTokens > secondaryLimit && input.smallResultLastResort === true) {
           const trimmed = trimSmallResults(messages, protectedFrom, input)
           smallResultsTrimmed = trimmed.count
           currentTokens -= trimmed.saved
         }
 
-        if (input.stubOldToolInputs === true && currentTokens > input.availableTokens) {
+        if (input.stubOldToolInputs === true && currentTokens > secondaryLimit) {
           const stubbed = stubOldToolInputs(messages, protectedFrom, input)
           inputsStubbed = stubbed.count
           currentTokens -= stubbed.saved
         }
 
-        if (currentTokens > input.availableTokens && (input.maxToolInputTokens ?? 0) > 0) {
+        if (currentTokens > secondaryLimit && (input.maxToolInputTokens ?? 0) > 0) {
           const capped = capToolCallInputs(messages, protectedFrom, input)
           inputsTrimmed = capped.count
           currentTokens -= capped.saved
         }
 
-        if (currentTokens > input.availableTokens) {
-          const capped = capRecentResults(messages, protectedFrom, input, currentTokens)
+        if (currentTokens > secondaryLimit) {
+          const capped = capRecentResults(
+            messages,
+            protectedFrom,
+            input,
+            currentTokens,
+            secondaryLimit,
+          )
           recentCapped = capped.count
           currentTokens -= capped.saved
         }
@@ -1925,9 +2097,10 @@ export function fitContext(input: FitContextInput): FitContextResult {
   return {
     beforeTokens,
     afterTokens: currentTokens,
-    headroomTokens: headroom,
+    headroomTokens: Math.max(0, input.availableTokens - truncateTo),
     truncated,
     deduplicated,
+    nearDuplicated,
     reasoningTrimmed,
     reasoningEligible,
     reasoningNoGain,

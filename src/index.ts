@@ -26,6 +26,15 @@ import {
   trailingToolOnlyTurns,
   type PressureEpisode,
 } from "./loop.js"
+import {
+  createCompactionControllerState,
+  recentToolRepetition,
+  recordCompactionFailure,
+  recordCompactionRequest,
+  stepCompactionController,
+  type CompactionControllerState,
+} from "./controller.js"
+import { resolveSoftWatermark } from "./watermark.js"
 import { getFilePaths, indexToolCalls } from "./protect.js"
 import {
   buildQuery,
@@ -245,6 +254,8 @@ export default Plugin.define({
     const autoCompactAt = new Map<string, number>()
     /** Attempts issued in the current pressure episode, for backoff. */
     const autoCompactAttempts = new Map<string, number>()
+    /** Adaptive compaction controller state per session. */
+    const compactionControllers = new Map<string, CompactionControllerState>()
     const ledgerStore = createLedgerStore(ctx.storage, logger)
     const retrievalStates = new Map<string, RetrievalState>()
     const retrievalHydrated = new Set<string>()
@@ -268,9 +279,9 @@ export default Plugin.define({
           hardCeiling,
           selectedSoftCeiling,
           softCeiling: effectiveSoftCeiling,
-          ceiling,
+          ceiling: baseCeiling,
         } = resolveCeiling(input, event.model.providerID, event.model.id, options)
-        if (ceiling <= 0) {
+        if (baseCeiling <= 0) {
           logger.warn("context ceiling is not positive; check output and safety reserves", {
             sessionID: event.sessionID,
             input,
@@ -286,11 +297,11 @@ export default Plugin.define({
         // inflated them by ~18% on 2026-12-22 Magento traffic.
         const fixed = estimateSystem(event.system, options.charsPerToken)
           + estimateTools(event.tools, options.charsPerToken)
-        const available = ceiling - fixed
-        if (available <= 0) {
+        const baseAvailable = baseCeiling - fixed
+        if (baseAvailable <= 0) {
           logger.warn("fixed system and tool definitions exceed the context ceiling", {
             sessionID: event.sessionID,
-            ceiling,
+            ceiling: baseCeiling,
             fixed,
           })
           return
@@ -300,21 +311,44 @@ export default Plugin.define({
         const hardAvailable = hardCeiling - fixed
         // In the default advisory mode the soft ceiling is only reported; the
         // request is trimmed against the hard model limit so context stays
-        // intact for agent effectiveness.
+        // intact for agent effectiveness. In enforce mode the soft ceiling is
+        // a hysteresis watermark with a bounded burst below the hard limit.
         const softEnforced = options.softCeilingMode === "enforce"
-        const ceilingKind: "soft" | "hard" = !softEnforced || hardAvailable <= softAvailable
+        const watermark = softEnforced
+          ? resolveSoftWatermark(softAvailable, hardAvailable, options)
+          : undefined
+        const ceiling = watermark ? fixed + watermark.highWaterTokens : baseCeiling
+        const available = watermark
+          ? watermark.highWaterTokens
+          : baseAvailable
+        const lowWaterTokens = watermark?.lowWaterTokens
+        const ceilingKind: "soft" | "hard" = !softEnforced || !watermark ||
+            hardAvailable <= softAvailable ||
+            watermark.highWaterTokens >= hardAvailable
           ? "hard"
           : "soft"
+        const watermarkDetails = watermark
+          ? {
+              watermark: {
+                lowWaterTokens: watermark.lowWaterTokens,
+                highWaterTokens: watermark.highWaterTokens,
+                burstTokens: watermark.burstTokens,
+                headroomTokens: watermark.headroomTokens,
+              },
+            }
+          : {}
 
         const beforeTokens = estimateMessages(
           event.messages,
           options.charsPerToken,
           options.denseCharsPerToken,
         )
+        const toolCalls = indexToolCalls(event.messages)
         let afterTokens = beforeTokens
         let headroomTokens = 0
         let truncated = 0
         let deduplicated = 0
+        let nearDuplicated = 0
         let reasoningTrimmed = 0
         let reasoningEligible = 0
         let reasoningNoGain = 0
@@ -342,7 +376,6 @@ export default Plugin.define({
             event.sessionID,
             event.messages,
           )
-          const toolCalls = indexToolCalls(event.messages)
           const retrieval = retrievalActive
             ? await hydrateRetrieval(
                 retrievalStore,
@@ -358,6 +391,7 @@ export default Plugin.define({
           const result = fitContext({
             messages: event.messages,
             availableTokens: available,
+            ...(lowWaterTokens !== undefined ? { targetTokens: lowWaterTokens } : {}),
             keepRecentMessages: options.keepRecentMessages,
             keepRecentTokens: options.keepRecentTokens,
             minToolResultTokens: options.minToolResultTokens,
@@ -373,6 +407,7 @@ export default Plugin.define({
             denseCharsPerToken: options.denseCharsPerToken,
             truncateToolResults: options.truncateToolResults,
             deduplicate: options.deduplicate,
+            utilityEviction: options.utilityEviction,
             dedupeTools: options.dedupeTools,
             protection: {
               tools: options.protectedTools,
@@ -406,6 +441,7 @@ export default Plugin.define({
           headroomTokens = result.headroomTokens
           truncated = result.truncated
           deduplicated = result.deduplicated
+          nearDuplicated = result.nearDuplicated
           reasoningTrimmed = result.reasoningTrimmed
           reasoningEligible = result.reasoningEligible
           reasoningNoGain = result.reasoningNoGain
@@ -475,6 +511,7 @@ export default Plugin.define({
           if (
             result.truncated > 0 ||
             result.deduplicated > 0 ||
+            result.nearDuplicated > 0 ||
             result.recentCapped > 0 ||
             result.reshrunk > 0 ||
             result.smallResultsTrimmed > 0 ||
@@ -496,6 +533,54 @@ export default Plugin.define({
         const excessTokens = Math.max(0, totalTokens - ceiling)
         const softExcessTokens = Math.max(0, totalTokens - effectiveSoftCeiling)
         const overSoftCeiling = softExcessTokens > 0
+        const now = Date.now()
+        const overBeforeCeiling = beforeTokens > available
+        const underPressure = overBudget || (softEnforced && overBeforeCeiling)
+        const toolOnlyTurns = trailingToolOnlyTurns(event.messages)
+        const loopSuspected =
+          options.autoCompactLoopAfterCalls > 0 &&
+          options.autoCompactLoopToolTurns > 0 &&
+          toolOnlyTurns >= options.autoCompactLoopToolTurns
+        let controller = compactionControllers.get(event.sessionID)
+        if (!controller) {
+          controller = createCompactionControllerState()
+          compactionControllers.set(event.sessionID, controller)
+        }
+        const controllerCeiling = softEnforced && ceilingKind === "soft" && watermark
+          ? fixed + watermark.highWaterTokens
+          : hardCeiling
+        const rewritesThisRequest =
+          truncated + deduplicated + nearDuplicated + reasoningTrimmed + recentCapped +
+          reshrunk + smallResultsTrimmed + inputsTrimmed + inputsStubbed
+        const decision = stepCompactionController(controller, {
+          totalTokens,
+          ceiling: controllerCeiling,
+          messages: event.messages.length,
+          now,
+          pressure: underPressure,
+          toolOnlyTurns,
+          repetitionRatio: recentToolRepetition(event.messages, toolCalls),
+          trimmed: rewritesThisRequest,
+          afterCalls: options.autoCompactAfterCalls,
+          loopAfterCalls: options.autoCompactLoopAfterCalls,
+          loopToolTurns: options.autoCompactLoopToolTurns,
+          forecastCalls: options.autoCompactForecastCalls,
+        })
+        const adaptiveDetails = {
+          adaptive: {
+            baseThreshold: decision.baseThreshold,
+            effectiveThreshold: decision.effectiveThreshold,
+            growthEma: Math.round(decision.growthEma),
+            loopScore: Number(decision.loopScore.toFixed(3)),
+            urgency: Number(decision.urgency.toFixed(3)),
+            thresholdScale: Number(decision.thresholdScale.toFixed(3)),
+            ...(decision.requestsToCeiling !== undefined
+              ? { requestsToCeiling: Number(decision.requestsToCeiling.toFixed(2)) }
+              : {}),
+            ...(decision.compactionSucceeded ? { compactionSucceeded: true } : {}),
+            ...(decision.compactionTimedOut ? { compactionTimedOut: true } : {}),
+          },
+        }
         const reasoningTrim = reasoningEligible > 0 || reasoningSkipped > 0
           ? {
               reasoningTrim: {
@@ -527,11 +612,13 @@ export default Plugin.define({
           beforeTokens,
           afterTokens,
           headroomTokens,
+          ...watermarkDetails,
           totalTokens,
           excessTokens,
           overBudget,
           truncated,
           deduplicated,
+          nearDuplicated,
           reasoningTrimmed,
           ...reasoningTrim,
           recentCapped,
@@ -549,13 +636,23 @@ export default Plugin.define({
           ...(diagnostics ? { diagnostics } : {}),
           ...(rot ? { rot } : {}),
           ...(retrievalShadow ? { retrieval: retrievalShadow } : {}),
+          ...adaptiveDetails,
         }
 
-        if (truncated > 0 || deduplicated > 0 || reshrunk > 0 || smallResultsTrimmed > 0) logger.info("tightened old tool results", details)
-        else if (reasoningTrimmed > 0 || recentCapped > 0 || inputsTrimmed > 0 || inputsStubbed > 0) logger.info("tightened context", details)
-        else logger.debug("context budget checked", details)
+        if (
+          truncated > 0 ||
+          deduplicated > 0 ||
+          nearDuplicated > 0 ||
+          reshrunk > 0 ||
+          smallResultsTrimmed > 0
+        ) {
+          logger.info("tightened old tool results", details)
+        } else if (reasoningTrimmed > 0 || recentCapped > 0 || inputsTrimmed > 0 || inputsStubbed > 0) {
+          logger.info("tightened context", details)
+        } else {
+          logger.debug("context budget checked", details)
+        }
 
-        const now = Date.now()
         const episode = trackOverBudget(
           overEpisodes,
           event.sessionID,
@@ -564,8 +661,6 @@ export default Plugin.define({
           25,
           { totalTokens, excessTokens },
         )
-        const overBeforeCeiling = beforeTokens > available
-        const underPressure = overBudget || (softEnforced && overBeforeCeiling)
         const pressureEpisode = trackPressureEpisode(
           pressureEpisodes,
           event.sessionID,
@@ -609,12 +704,14 @@ export default Plugin.define({
             softExcessTokens,
             fixed,
             available,
+            ...watermarkDetails,
             beforeTokens,
             afterTokens,
             totalTokens,
             excessTokens,
             truncated,
             deduplicated,
+            nearDuplicated,
             reasoningTrimmed,
             ...reasoningTrim,
             recentCapped,
@@ -646,14 +743,7 @@ export default Plugin.define({
         }
 
         const autoCompactState = pressureEpisode
-        const toolOnlyTurns = trailingToolOnlyTurns(event.messages)
-        const loopSuspected =
-          options.autoCompactLoopAfterCalls > 0 &&
-          options.autoCompactLoopToolTurns > 0 &&
-          toolOnlyTurns >= options.autoCompactLoopToolTurns
-        const compactThreshold = loopSuspected
-          ? Math.min(options.autoCompactAfterCalls, options.autoCompactLoopAfterCalls)
-          : options.autoCompactAfterCalls
+        const compactThreshold = decision.effectiveThreshold
         if (
           options.mode === "enforce" &&
           underPressure &&
@@ -675,7 +765,11 @@ export default Plugin.define({
             autoCompactAt.set(event.sessionID, now)
             autoCompactAttempts.set(event.sessionID, attempts + 1)
             const overSeconds = Math.max(0, Math.round((now - autoCompactState.since) / 1000))
-            const trigger = loopSuspected ? "tool-only-loop" : "over-calls"
+            const trigger = loopSuspected
+              ? "tool-only-loop"
+              : decision.forecastUrgency >= 0.5
+                ? "growth-forecast"
+                : "over-calls"
             const nextCooldownMs = autoCompactCooldownMs(
               options.autoCompactCooldownSeconds,
               attempts + 1,
@@ -683,6 +777,7 @@ export default Plugin.define({
             )
             const cooldownSeconds = Math.round(nextCooldownMs / 1000)
             if (typeof ctx.session.compact !== "function") {
+              recordCompactionFailure(controller)
               logger.warn("automatic compaction unavailable on this host", {
                 recordType: "auto-compact-unavailable",
                 sessionID: event.sessionID,
@@ -690,6 +785,7 @@ export default Plugin.define({
                 modelID: event.model.id,
                 totalTokens,
                 ceiling,
+                ...watermarkDetails,
                 excessTokens,
                 overBeforeCeiling,
                 beforeTokens,
@@ -702,9 +798,11 @@ export default Plugin.define({
                 toolOnlyTurns,
                 attempts: attempts + 1,
                 cooldownSeconds,
+                ...adaptiveDetails,
                 hint: "compact manually or start a new session",
               })
             } else {
+              recordCompactionRequest(controller, event.messages.length, totalTokens, now)
               logger.warn("requesting automatic compaction", {
                 recordType: "auto-compact",
                 sessionID: event.sessionID,
@@ -714,6 +812,7 @@ export default Plugin.define({
                 softCeilingMode: options.softCeilingMode,
                 totalTokens,
                 ceiling,
+                ...watermarkDetails,
                 excessTokens,
                 overBeforeCeiling,
                 beforeTokens,
@@ -728,11 +827,13 @@ export default Plugin.define({
                 toolOnlyTurns,
                 attempts: attempts + 1,
                 cooldownSeconds,
+                ...adaptiveDetails,
               })
               // Fire and forget: the request must not wait on host compaction.
               void Promise.resolve()
                 .then(() => ctx.session.compact!({ sessionID: event.sessionID }))
                 .catch((error) => {
+                  recordCompactionFailure(controller)
                   logger.warn("automatic compaction request failed", {
                     recordType: "auto-compact-failed",
                     sessionID: event.sessionID,
@@ -775,6 +876,8 @@ export default Plugin.define({
       outputReserve: options.outputReserve,
       safetyTokens: options.safetyTokens,
       softSafetyTokens: options.softSafetyTokens,
+      softBurstRatio: options.softBurstRatio,
+      softBurstTokens: options.softBurstTokens,
       keepRecentMessages: options.keepRecentMessages,
       keepRecentTokens: options.keepRecentTokens,
       ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
@@ -790,9 +893,11 @@ export default Plugin.define({
       autoCompactAfterCalls: options.autoCompactAfterCalls,
       autoCompactLoopAfterCalls: options.autoCompactLoopAfterCalls,
       autoCompactLoopToolTurns: options.autoCompactLoopToolTurns,
+      autoCompactForecastCalls: options.autoCompactForecastCalls,
       autoCompactCooldownSeconds: options.autoCompactCooldownSeconds,
       autoCompactMaxCooldownSeconds: options.autoCompactMaxCooldownSeconds,
       truncateToolResults: options.truncateToolResults,
+      utilityEviction: options.utilityEviction,
       deduplicate: options.deduplicate,
       dedupeTools: options.dedupeTools,
       protectedTools: options.protectedTools.length,
@@ -833,6 +938,7 @@ export default Plugin.define({
       pressureEpisodes.clear()
       autoCompactAt.clear()
       autoCompactAttempts.clear()
+      compactionControllers.clear()
       retrievalStates.clear()
       retrievalHydrated.clear()
       for (const registration of registrations.reverse()) {

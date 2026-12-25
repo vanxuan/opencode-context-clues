@@ -45,6 +45,15 @@ export interface Options {
    * with the hard ceiling. Zero disables the soft-ceiling safety margin.
    */
   readonly softSafetyTokens: number
+  /**
+   * In enforce mode, share of the soft message budget that may be used as a
+   * bounded burst above the soft ceiling before trimming starts. The burst is
+   * capped by `softBurstTokens` and never exceeds the hard limit. Zero makes
+   * enforcement strict at the soft ceiling.
+   */
+  readonly softBurstRatio: number
+  /** Cap on the soft-ceiling burst, in estimated tokens. Zero disables burst. */
+  readonly softBurstTokens: number
   /** Newest messages that are never truncated. */
   readonly keepRecentMessages: number
   /**
@@ -125,12 +134,25 @@ export interface Options {
   readonly autoCompactLoopAfterCalls: number
   /** Consecutive tool-only assistant turns needed to consider it a loop. */
   readonly autoCompactLoopToolTurns: number
+  /**
+   * Forecast horizon in calls for the adaptive compaction controller. When the
+   * EWMA token-growth forecast projects reaching the enforced ceiling within
+   * this many calls, the pressure threshold is shortened. Zero disables the
+   * forecast term.
+   */
+  readonly autoCompactForecastCalls: number
   /** Minimum seconds before the first automatic compaction retry. */
   readonly autoCompactCooldownSeconds: number
   /** Upper bound for the exponential compaction retry backoff. */
   readonly autoCompactMaxCooldownSeconds: number
   /** Master switch for request rewriting: size truncation and deduplication. */
   readonly truncateToolResults: boolean
+  /**
+   * Rank old tool results by utility (recency, path frequency, active-path
+   * pinning, task overlap, superseded reads, near-duplicates) instead of
+   * truncating strictly oldest-first, and collapse near-duplicate outputs.
+   */
+  readonly utilityEviction: boolean
   /** Collapse repeated calls with identical arguments and output to a pointer at the first output. */
   readonly deduplicate: boolean
   /** Tool names or globs eligible for deduplication. Empty disables the pass. */
