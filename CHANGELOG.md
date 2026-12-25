@@ -4,6 +4,14 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.30 - 2026-12-25
+
+- **Default `softCeiling` raised to `250000`.** `DEFAULT_OPTIONS.softCeiling`
+  now matches the Magento workspace target (was `150000`); an explicit
+  `softCeiling` in `.opencode/context-clues.json` still overrides it.
+  Validation: 211 tests pass on Node 24.23.0, typecheck clean; new assertion in
+  `options.test.ts` verifies the default and parsed value.
+
 ## 0.2.29 - 2026-12-25
 
 - **Enforce-mode soft ceiling now drives automatic compaction from pre-trim

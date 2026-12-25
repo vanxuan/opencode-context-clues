@@ -21,7 +21,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   enabled: true,
   mode: "enforce",
   softCeilingMode: "advisory",
-  softCeiling: 150_000,
+  softCeiling: 250_000,
   softCeilings: Object.freeze({}),
   outputReserve: 16_384,
   safetyTokens: 8_192,

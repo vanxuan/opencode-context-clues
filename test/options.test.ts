@@ -195,6 +195,11 @@ test("parseOptions defaults retrieval to shadow", () => {
   assert.equal(parseOptions({ retrievalMode: "off" }).retrievalMode, "off")
 })
 
+test("parseOptions defaults softCeiling to 250000", () => {
+  assert.equal(DEFAULT_OPTIONS.softCeiling, 250_000)
+  assert.equal(parseOptions({}).softCeiling, 250_000)
+})
+
 test("parseOptions accepts every mode and bounds numeric fields", () => {
   for (const mode of ["enforce", "observe"] as const) {
     assert.equal(parseOptions({ mode }).mode, mode)

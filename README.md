@@ -133,7 +133,7 @@ to 03:36 (actual prompt 209,175).
 | `enabled` | `true` | Register the context hook. |
 | `mode` | `"enforce"` | `enforce` mutates the outgoing request; `observe` only measures and logs. |
 | `softCeilingMode` | `"advisory"` | `advisory` keeps the soft ceiling as a reported target and enforces only the hard model limit so old context stays intact; `enforce` trims requests down to the soft ceiling and treats pre-trim pressure above it as an automatic-compaction trigger, so long tool-only runs cannot hide under the cap. |
-| `softCeiling` | `150000` | Soft token ceiling target for the whole request. |
+| `softCeiling` | `250000` | Soft token ceiling target for the whole request. |
 | `softCeilings` | `{}` | Per-model overrides keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `softCeiling`. |
 | `outputReserve` | `16384` | Tokens reserved for the response. |
 | `safetyTokens` | `8192` | Extra room for estimation error and provider overhead on the hard ceiling. |
