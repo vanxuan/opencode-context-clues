@@ -165,6 +165,57 @@ test("requests host compaction after sustained over-budget calls and respects co
   assert.deepEqual(host.compactCalls, ["ses_auto"])
 })
 
+test("enforce soft ceiling compacts tool-only pressure even when trimming fits", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    softCeilingMode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    autoCompactAfterCalls: 20,
+    autoCompactLoopAfterCalls: 2,
+    autoCompactLoopToolTurns: 2,
+    autoCompactCooldownSeconds: 300,
+    truncateToolResults: true,
+  })
+  t.after(cleanup)
+
+  const giantOld = "x".repeat(20_000)
+  const pressureEvent = (): SessionContextEvent => {
+    const event = eventFor("ses_soft_pressure", "")
+    return {
+      ...event,
+      messages: [
+        { role: "assistant", content: [{ type: "tool-call", id: "old", name: "shell", input: { command: "cat big" } }] },
+        { role: "tool", content: [{ type: "tool-result", id: "old", name: "shell", result: { type: "text", value: giantOld } }] },
+        { role: "assistant", content: [{ type: "tool-call", id: "a", name: "read", input: { path: "a" } }] },
+        { role: "tool", content: [{ type: "tool-result", id: "a", name: "read", result: { type: "text", value: "ok" } }] },
+        { role: "assistant", content: [{ type: "tool-call", id: "b", name: "read", input: { path: "b" } }] },
+        { role: "tool", content: [{ type: "tool-result", id: "b", name: "read", result: { type: "text", value: "ok" } }] },
+      ],
+    }
+  }
+
+  const first = pressureEvent()
+  await host.contextHook(first)
+  const oldResult = (first.messages[1]!.content as { result: { value: string } }[])[0]!
+  assert.match(oldResult.result.value, /context-clues/)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, [])
+
+  await host.contextHook(pressureEvent())
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, ["ses_soft_pressure"])
+
+  // Still under pressure and inside the cooldown: do not ask again.
+  await host.contextHook(pressureEvent())
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, ["ses_soft_pressure"])
+})
+
 test("requests compaction earlier when trailing assistant turns are all tool calls", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",

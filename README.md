@@ -50,7 +50,8 @@ For every model dispatch it:
    target. By default (`softCeilingMode: "advisory"`) the request is only
    capped at the hard model limit, keeping context intact for agent
    effectiveness; set `softCeilingMode: "enforce"` to also trim down to the
-   soft ceiling.
+   soft ceiling and treat requests that enter above it as automatic
+   compaction pressure.
 4. Estimates the fixed system and tool-definition cost.
 5. When over the effective ceiling, collapses older copies of identical tool calls, then
    truncates a batch of old tool-result values until the request fits with a
@@ -85,8 +86,12 @@ ceiling. In the default `advisory` mode the soft ceiling is diagnostic only:
 every request line carries `softExcessTokens` and `overSoftCeiling` so soft
 drift stays visible, while trimming and auto-compaction only react to
 `ceiling`/`overBudget`, which use the hard limit. Set `softCeilingMode:
-"enforce"` for the previous behavior where requests were capped well below
-the model window. The debug line carries
+"enforce"` to cap requests at the soft ceiling. Under enforce, a request that
+entered above the effective ceiling counts as budget pressure even after
+trimming brings it under the cap, so a long tool-only session still reaches
+automatic host compaction instead of living forever inside the trimmed
+window. Advisory mode never compacts for soft-ceiling pressure alone. The
+debug line carries
 `fixed`, `messages`, `systemParts`, and `toolCount` to show which side drifted;
 lower `charsPerToken` for code-heavy projects, raise it when a session is
 trimmed well below the provider's reported prompt.
@@ -127,7 +132,7 @@ to 03:36 (actual prompt 209,175).
 | --- | --- | --- |
 | `enabled` | `true` | Register the context hook. |
 | `mode` | `"enforce"` | `enforce` mutates the outgoing request; `observe` only measures and logs. |
-| `softCeilingMode` | `"advisory"` | `advisory` keeps the soft ceiling as a reported target and enforces only the hard model limit so old context stays intact; `enforce` also trims requests down to the soft ceiling. |
+| `softCeilingMode` | `"advisory"` | `advisory` keeps the soft ceiling as a reported target and enforces only the hard model limit so old context stays intact; `enforce` trims requests down to the soft ceiling and treats pre-trim pressure above it as an automatic-compaction trigger, so long tool-only runs cannot hide under the cap. |
 | `softCeiling` | `150000` | Soft token ceiling target for the whole request. |
 | `softCeilings` | `{}` | Per-model overrides keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `softCeiling`. |
 | `outputReserve` | `16384` | Tokens reserved for the response. |
@@ -144,11 +149,11 @@ to 03:36 (actual prompt 209,175).
 | `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning and `stubOldToolInputs`. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. The capped input is committed in the session ledger (`kind: "input"`) and re-applied on later requests so the prefix stays stable and the cap is not re-announced. `0` disables the pass. |
 | `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old tool results at or below `minToolResultTokens` are replaced header-only and committed, so their call inputs become eligible in the same pass. Off by default so `minToolResultTokens` keeps protecting small outputs. |
 | `stubOldToolInputs` | `false` | Last-resort pass: when still over budget, replace old ledger-backed tool-call input values with `[omitted]` in one pass (top-level keys kept); protected calls, the protected tail, calls without committed results, and read-only tools (`read`, `shell`, `grep`, `glob`, `list`, `search`, `webfetch`) are untouched. |
-| `autoCompactAfterCalls` | `20` | When an over-budget episode reaches this many consecutive calls, request host compaction via `ctx.session.compact()` and log an `auto-compact` record; `0` disables the request. |
-| `autoCompactLoopAfterCalls` | `5` | Lower over-budget call threshold used when trailing assistant turns are all tool calls; `0` disables the early loop trigger. |
+| `autoCompactAfterCalls` | `20` | When a budget-pressure episode reaches this many consecutive calls, request host compaction via `ctx.session.compact()` and log an `auto-compact` record; in enforce mode pressure includes a request that entered above the effective ceiling even if trimming fit it. `0` disables the request. |
+| `autoCompactLoopAfterCalls` | `5` | Lower pressure call threshold used when trailing assistant turns are all tool calls; `0` disables the early loop trigger. |
 | `autoCompactLoopToolTurns` | `5` | Consecutive trailing tool-call-only assistant turns that count as a tool-only loop. |
 | `autoCompactCooldownSeconds` | `300` | Minimum seconds between automatic compaction attempts for one session; a rejected attempt or an unavailable `ctx.session.compact()` logs `auto-compact-failed`/`auto-compact-unavailable` and waits for the cooldown before retrying. |
-| `autoCompactMaxCooldownSeconds` | `3600` | Cap for exponential backoff of the compaction retry cooldown (doubles per attempt, resets when a request fits). |
+| `autoCompactMaxCooldownSeconds` | `3600` | Cap for exponential backoff of the compaction retry cooldown (doubles per attempt, resets when pressure clears). |
 | `truncateToolResults` | `true` | Master switch for request rewriting (truncation, old-stub compaction, deduplication, small-result last-resort stubbing, and tool-input capping). |
 | `deduplicate` | `true` | Collapse later copies of an identical call to a pointer at the first output. |
 | `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |

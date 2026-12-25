@@ -20,7 +20,12 @@ import type { SessionLedger } from "./ledger.js"
 import { createLedgerStore, hydrateLedger } from "./ledger-store.js"
 import { parseOptions, resolveCeiling } from "./options.js"
 import { isLongEpisode, trackOverBudget, type OverEpisode } from "./episodes.js"
-import { autoCompactCooldownMs, trailingToolOnlyTurns } from "./loop.js"
+import {
+  autoCompactCooldownMs,
+  trackPressureEpisode,
+  trailingToolOnlyTurns,
+  type PressureEpisode,
+} from "./loop.js"
 import { getFilePaths, indexToolCalls } from "./protect.js"
 import {
   buildQuery,
@@ -234,9 +239,11 @@ export default Plugin.define({
     const ledgers = new Map<string, SessionLedger>()
     const hydrated = new Set<string>()
     const overEpisodes = new Map<string, OverEpisode>()
+    /** Consecutive calls under the effective budget, including enforced soft pressure. */
+    const pressureEpisodes = new Map<string, PressureEpisode>()
     /** Last time an automatic compaction request was issued, per session. */
     const autoCompactAt = new Map<string, number>()
-    /** Attempts issued in the current over-budget episode, for backoff. */
+    /** Attempts issued in the current pressure episode, for backoff. */
     const autoCompactAttempts = new Map<string, number>()
     const ledgerStore = createLedgerStore(ctx.storage, logger)
     const retrievalStates = new Map<string, RetrievalState>()
@@ -548,15 +555,24 @@ export default Plugin.define({
         else if (reasoningTrimmed > 0 || recentCapped > 0 || inputsTrimmed > 0 || inputsStubbed > 0) logger.info("tightened context", details)
         else logger.debug("context budget checked", details)
 
+        const now = Date.now()
         const episode = trackOverBudget(
           overEpisodes,
           event.sessionID,
           overBudget,
-          Date.now(),
+          now,
           25,
           { totalTokens, excessTokens },
         )
-        if (!overBudget) {
+        const overBeforeCeiling = beforeTokens > available
+        const underPressure = overBudget || (softEnforced && overBeforeCeiling)
+        const pressureEpisode = trackPressureEpisode(
+          pressureEpisodes,
+          event.sessionID,
+          underPressure,
+          now,
+        )
+        if (!underPressure) {
           autoCompactAt.delete(event.sessionID)
           autoCompactAttempts.delete(event.sessionID)
         }
@@ -629,7 +645,7 @@ export default Plugin.define({
           else logger.info(message, overDetails)
         }
 
-        const autoCompactState = overEpisodes.get(event.sessionID)
+        const autoCompactState = pressureEpisode
         const toolOnlyTurns = trailingToolOnlyTurns(event.messages)
         const loopSuspected =
           options.autoCompactLoopAfterCalls > 0 &&
@@ -640,12 +656,11 @@ export default Plugin.define({
           : options.autoCompactAfterCalls
         if (
           options.mode === "enforce" &&
-          overBudget &&
+          underPressure &&
           compactThreshold > 0 &&
           autoCompactState !== undefined &&
           autoCompactState.calls >= compactThreshold
         ) {
-          const now = Date.now()
           const attempts = autoCompactAttempts.get(event.sessionID) ?? 0
           const cooldownMs = autoCompactCooldownMs(
             options.autoCompactCooldownSeconds,
@@ -654,9 +669,9 @@ export default Plugin.define({
           )
           const last = autoCompactAt.get(event.sessionID) ?? 0
           if (now - last >= cooldownMs) {
-            // Record the attempt before checking availability or awaiting the
-            // host, so an unavailable or failing compact() is retried at most
-            // once per cooldown instead of on every over-budget call.
+            // Record the attempt before compaction availability or awaiting
+            // the host, so an unavailable or failing compact() is retried at
+            // most once per cooldown instead of on every over-budget call.
             autoCompactAt.set(event.sessionID, now)
             autoCompactAttempts.set(event.sessionID, attempts + 1)
             const overSeconds = Math.max(0, Math.round((now - autoCompactState.since) / 1000))
@@ -676,6 +691,10 @@ export default Plugin.define({
                 totalTokens,
                 ceiling,
                 excessTokens,
+                overBeforeCeiling,
+                beforeTokens,
+                afterTokens,
+                available,
                 messages: event.messages.length,
                 overCalls: autoCompactState.calls,
                 overSeconds,
@@ -691,9 +710,15 @@ export default Plugin.define({
                 sessionID: event.sessionID,
                 providerID: event.model.providerID,
                 modelID: event.model.id,
+                ceilingKind,
+                softCeilingMode: options.softCeilingMode,
                 totalTokens,
                 ceiling,
                 excessTokens,
+                overBeforeCeiling,
+                beforeTokens,
+                afterTokens,
+                available,
                 messages: event.messages.length,
                 ledgerSize,
                 reapplied,
@@ -713,6 +738,7 @@ export default Plugin.define({
                     sessionID: event.sessionID,
                     overCalls: autoCompactState.calls,
                     overSeconds,
+                    trigger,
                     attempts: attempts + 1,
                     cooldownSeconds,
                     error: String(error),
@@ -804,6 +830,7 @@ export default Plugin.define({
       ledgers.clear()
       hydrated.clear()
       overEpisodes.clear()
+      pressureEpisodes.clear()
       autoCompactAt.clear()
       autoCompactAttempts.clear()
       retrievalStates.clear()

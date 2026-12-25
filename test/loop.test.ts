@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { autoCompactCooldownMs, trailingToolOnlyTurns } from "../src/loop.js"
+import {
+  autoCompactCooldownMs,
+  trackPressureEpisode,
+  trailingToolOnlyTurns,
+} from "../src/loop.js"
 import type { RequestMessage } from "../src/types.js"
 
 function assistant(content: unknown[]): RequestMessage {
@@ -44,6 +48,15 @@ test("trailingToolOnlyTurns stops at an assistant text reply or user prompt", ()
     { role: "user", content: [{ type: "text", text: "continue" }] },
   ]
   assert.equal(trailingToolOnlyTurns(withUser), 0)
+})
+
+test("trackPressureEpisode increments, resets, and restarts a pressure streak", () => {
+  const episodes = new Map<string, { since: number; calls: number }>()
+  assert.deepEqual(trackPressureEpisode(episodes, "s", true, 100), { since: 100, calls: 1 })
+  assert.deepEqual(trackPressureEpisode(episodes, "s", true, 200), { since: 100, calls: 2 })
+  assert.equal(trackPressureEpisode(episodes, "s", false, 300), undefined)
+  assert.equal(episodes.has("s"), false)
+  assert.deepEqual(trackPressureEpisode(episodes, "s", true, 400), { since: 400, calls: 1 })
 })
 
 test("autoCompactCooldownMs doubles per attempt up to its cap", () => {

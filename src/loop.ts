@@ -57,6 +57,37 @@ export function trailingToolOnlyTurns(messages: readonly RequestMessage[]): numb
 }
 
 /**
+ * Consecutive model calls under budget pressure. In advisory mode pressure is
+ * the post-trim over-budget state; in enforce mode it also includes a request
+ * that entered above the effective ceiling and was trimmed back under it.
+ */
+export interface PressureEpisode {
+  since: number
+  calls: number
+}
+
+/** Update the per-session pressure streak. Returns undefined once pressure clears. */
+export function trackPressureEpisode(
+  episodes: Map<string, PressureEpisode>,
+  sessionID: string,
+  underPressure: boolean,
+  now: number,
+): PressureEpisode | undefined {
+  if (!underPressure) {
+    episodes.delete(sessionID)
+    return undefined
+  }
+  const existing = episodes.get(sessionID)
+  if (existing) {
+    existing.calls += 1
+    return existing
+  }
+  const created: PressureEpisode = { since: now, calls: 1 }
+  episodes.set(sessionID, created)
+  return created
+}
+
+/**
  * Cooldown before the next automatic compaction attempt. `attemptsMade` is
  * the number of attempts already issued for this session; the first retry
  * waits the base cooldown, then doubles up to `maxSeconds`.

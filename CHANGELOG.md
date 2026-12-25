@@ -4,6 +4,26 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.29 - 2026-12-25
+
+- **Enforce-mode soft ceiling now drives automatic compaction from pre-trim
+  pressure.** The 2026-12-25 SWA-556 long run (`ses_d5e067c0...`) under
+  `softCeilingMode: "enforce"` and a 241,808-token ceiling ran 561 tool-only
+  turns without assistant text: trimming kept every request under the soft
+  cap, so `overBudget` stayed false and the tool-only-loop auto-compaction
+  never fired until the user interrupted the run. In enforce mode, a request
+  that enters above the effective ceiling is now tracked as budget pressure
+  even when trimming brings it back under the cap. The existing
+  `autoCompactLoopAfterCalls`/`autoCompactLoopToolTurns` threshold then asks
+  the host to compact after a few pressure calls, while trimming still keeps
+  the outgoing request under the ceiling. Advisory mode is unchanged: it does
+  not compact for soft-ceiling pressure alone. Auto-compaction logs now carry
+  `ceilingKind`/`softCeilingMode`, `overBeforeCeiling`, `beforeTokens`,
+  `afterTokens`, and `available`.
+- Validation: 210 tests pass on Node 24.23.0, typecheck clean; new tests cover
+  soft-pressure compaction with successful trimming, cooldown suppression,
+  pressure-streak reset, and the advisory no-compaction path.
+
 ## 0.2.28 - 2026-12-25
 
 - **Default `retrievalMode` to `"shadow"`.** Shadow capture still requires

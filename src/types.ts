@@ -2,7 +2,6 @@ export type LogLevel = "silent" | "error" | "info" | "debug"
 
 /** `enforce` mutates the outgoing request; `observe` only logs measurements. */
 export type ContextMode = "enforce" | "observe"
-/** `advisory` (default) keeps the soft ceiling as a target but only enforces the hard model limit. */
 export type SoftCeilingMode = "advisory" | "enforce"
 
 /** Phase 1: `off` or `shadow` (capture, index, rank, but never inject). */
@@ -24,7 +23,9 @@ export interface Options {
   /**
    * `advisory` (default) logs the soft ceiling as a target but enforces only
    * the hard model limit, preserving context for agent effectiveness.
-   * `enforce` trims down to the soft ceiling as well.
+   * `enforce` trims down to the soft ceiling and treats a request that entered
+   * above it as budget pressure for automatic compaction, so trimming cannot
+   * hide a long tool-only run forever.
    */
   readonly softCeilingMode: SoftCeilingMode
   /** Soft ceiling for the whole outgoing request, in estimated tokens. */
@@ -110,11 +111,14 @@ export interface Options {
    */
   readonly smallResultLastResort: boolean
   /**
-   * Request host compaction once an over-budget episode reaches this many
-   * consecutive calls. A saturated session can sit above the ceiling for
-   * hundreds of calls with no task boundary for the host to compact at (the
-   * 2026-12-24 SWA-557 job ran 425 calls over budget); asking the host to
-   * compact breaks that loop. `0` disables the request.
+   * Request host compaction once a budget-pressure episode reaches this many
+   * consecutive calls. In advisory mode pressure is a request still over the
+   * hard limit after trimming; in enforce mode it also includes a request that
+   * entered above the effective ceiling even when trimming fit it. A
+   * saturated session can sit above the ceiling for hundreds of calls with no
+   * task boundary for the host to compact at (the 2026-12-24 SWA-557 job ran
+   * 425 calls over budget); asking the host to compact breaks that loop. `0`
+   * disables the request.
    */
   readonly autoCompactAfterCalls: number
   /** Lower threshold used when trailing assistant turns are all tool calls. */
