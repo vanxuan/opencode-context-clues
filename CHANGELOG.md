@@ -4,6 +4,16 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.28 - 2026-12-25
+
+- **Default `retrievalMode` to `"shadow"`.** Shadow capture still requires
+  `mode: "enforce"` and `logLevel: "debug"` to activate, and remains
+  observation-only (captured chunks are indexed and ranked in plugin storage,
+  logged in the `retrieval` debug block, and never injected into the request).
+  Set `retrievalMode: "off"` to disable it. Validation: `npm run check` passes
+  with 208 tests on Node 24.23.0, typecheck clean; `options.test.ts` now asserts
+  the default is `"shadow"`.
+
 ## 0.2.27 - 2026-12-25
 
 - **Make the soft ceiling advisory by default (`softCeilingMode`).** Field

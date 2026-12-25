@@ -47,7 +47,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   dedupeTools: DEFAULT_DEDUPE_TOOLS,
   protectedTools: DEFAULT_PROTECTED_TOOLS,
   protectedFilePatterns: Object.freeze([]),
-  retrievalMode: "off",
+  retrievalMode: "shadow",
   retrievalMaxChunks: 300,
   retrievalMaxBytes: 1_000_000,
   retrievalTopK: 4,

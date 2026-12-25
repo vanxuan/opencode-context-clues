@@ -154,7 +154,7 @@ to 03:36 (actual prompt 209,175).
 | `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |
 | `protectedTools` | see below | Tool names or globs whose results are never rewritten. |
 | `protectedFilePatterns` | `[]` | File globs that protect the call which touched them. |
-| `retrievalMode` | `"off"` | `off` or `shadow`. Shadow captures and ranks pruned output but never injects it. |
+| `retrievalMode` | `"shadow"` | `off` or `shadow`; defaults to `shadow`, which captures and ranks pruned output (when `mode: "enforce"` and `logLevel: "debug"`) but never injects it. |
 | `retrievalMaxChunks` | `300` | Cap on captured retrieval chunks per session; `0` disables capture. |
 | `retrievalMaxBytes` | `1000000` | Approximate byte cap on captured chunks per session. |
 | `retrievalTopK` | `4` | Hits reported by the shadow query. |

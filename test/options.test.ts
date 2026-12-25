@@ -189,6 +189,12 @@ test("parseOptions treats an explicit empty list as authoritative", () => {
   assert.equal(parseOptions({ protectedTools: ["", "  "] }).protectedTools.length, 0)
 })
 
+test("parseOptions defaults retrieval to shadow", () => {
+  assert.equal(DEFAULT_OPTIONS.retrievalMode, "shadow")
+  assert.equal(parseOptions({}).retrievalMode, "shadow")
+  assert.equal(parseOptions({ retrievalMode: "off" }).retrievalMode, "off")
+})
+
 test("parseOptions accepts every mode and bounds numeric fields", () => {
   for (const mode of ["enforce", "observe"] as const) {
     assert.equal(parseOptions({ mode }).mode, mode)
