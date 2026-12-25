@@ -184,6 +184,53 @@ test("stubOldToolInputs skips protected tail, uncommitted calls, protected calls
   assert.ok(result.inputsStubbed >= 1)
 })
 
+test("capped tool-call inputs are persisted in the ledger and stay capped on later requests", () => {
+  const build = () => [
+    { role: "assistant" as const, content: [{ type: "tool-call", id: "call_1", name: "shell", input: { command: `echo ${"x".repeat(4_000)}` } }] },
+    { role: "tool" as const, content: [{ type: "tool-result", id: "call_1", name: "shell", result: { type: "text", value: "ok" } }] },
+    { role: "user" as const, content: [{ type: "text", text: "now" }] },
+  ]
+  const first = session(build())
+  const input1 = inputFor(first.messages, {
+    availableTokens: 40,
+    keepRecentMessages: 1,
+    stubOldToolInputs: false,
+    maxToolInputTokens: 16,
+    ledger: first.ledger,
+  })
+  const run1 = fitContext(input1)
+  assert.equal(run1.inputsTrimmed, 1)
+  assert.equal(first.ledger.get("input:call_1")?.kind, "input")
+
+  // Next request starts from the host's raw input again with the same ledger.
+  const second = build()
+  const run2 = fitContext(inputFor(second, {
+    availableTokens: 1_000_000,
+    keepRecentMessages: 1,
+    stubOldToolInputs: false,
+    maxToolInputTokens: 16,
+    ledger: first.ledger,
+  }))
+  assert.equal(run2.inputsTrimmed, 0)
+  const capped = (second[0]!.content as { input: { command: string } }[])[0]!.input.command
+  assert.ok(capped.length <= 69)
+  assert.equal(run2.afterTokens, run1.afterTokens)
+
+  // A tight follow-up request does not count the committed cap as a new trim
+  // and does not flip the input back to raw.
+  const third = build()
+  const run3 = fitContext(inputFor(third, {
+    availableTokens: 40,
+    keepRecentMessages: 1,
+    stubOldToolInputs: false,
+    maxToolInputTokens: 16,
+    ledger: first.ledger,
+  }))
+  assert.equal(run3.inputsTrimmed, 0)
+  assert.equal(run3.afterTokens, run1.afterTokens)
+  assert.ok((third[0]!.content as { input: { command: string } }[])[0]!.input.command.length <= 69)
+})
+
 test("stubOldToolInputs is idempotent and stable across repeated requests", () => {
   const first = fitContext(inputFor(longHistory(24)))
   const second = fitContext(inputFor(longHistory(24)))

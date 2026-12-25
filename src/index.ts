@@ -458,7 +458,15 @@ export default Plugin.define({
             retrievalShadow = shadowResult(query, index, hits, excludePaths)
           }
 
-          if (result.truncated > 0 || result.deduplicated > 0 || result.recentCapped > 0 || result.reshrunk > 0 || result.smallResultsTrimmed > 0) {
+          if (
+            result.truncated > 0 ||
+            result.deduplicated > 0 ||
+            result.recentCapped > 0 ||
+            result.reshrunk > 0 ||
+            result.smallResultsTrimmed > 0 ||
+            result.inputsTrimmed > 0 ||
+            result.inputsStubbed > 0
+          ) {
             ledgerStore.save(event.sessionID, ledger)
           }
 

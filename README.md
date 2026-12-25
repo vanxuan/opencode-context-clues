@@ -131,7 +131,7 @@ to 03:36 (actual prompt 209,175).
 | `truncateHeadroomTokens` | `40000` | Cap on that batch headroom, in estimated tokens. |
 | `trimReasoning` | `"off"` | `off` or `last-resort`. The latter replaces every eligible old plain reasoning part in one pass, after tool-result truncation when old results can fit the request, or before it when even rewriting every eligible old result cannot fit it. One pass keeps the trim frontier at the tail and the cached prefix stable. Signed, encrypted, and redacted reasoning is never touched; provider metadata that only names the reasoning field is preserved. |
 | `maxRecentToolResultTokens` | `0` | Maximum size for a protected-tail tool result when the request is still over budget after reasoning. Older results are capped oldest-first just enough to cover the remaining deficit, never above this cap; deficit-aware shaving below the cap only runs when capping the eligible tail can actually bring the request under budget, otherwise results above the cap are trimmed to it and smaller fresh results are left intact. `0` disables the pass. |
-| `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. `0` disables the pass. |
+| `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning and `stubOldToolInputs`. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. The capped input is committed in the session ledger (`kind: "input"`) and re-applied on later requests so the prefix stays stable and the cap is not re-announced. `0` disables the pass. |
 | `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old tool results at or below `minToolResultTokens` are replaced header-only and committed, so their call inputs become eligible in the same pass. Off by default so `minToolResultTokens` keeps protecting small outputs. |
 | `stubOldToolInputs` | `false` | Last-resort pass: when still over budget, replace old ledger-backed tool-call input values with `[omitted]` in one pass (top-level keys kept); protected calls, the protected tail, calls without committed results, and read-only tools (`read`, `shell`, `grep`, `glob`, `list`, `search`, `webfetch`) are untouched. |
 | `autoCompactAfterCalls` | `20` | When an over-budget episode reaches this many consecutive calls, request host compaction via `ctx.session.compact()` and log an `auto-compact` record; `0` disables the request. |
@@ -294,7 +294,11 @@ Once a result is rewritten, the decision is committed to a per-session ledger.
 Later requests re-apply the stored placeholder verbatim, and new rewrites are
 appended; a committed rewrite is not re-truncated or moved unless the session
 is still over budget and an old stub is much larger than `placeholderTokens`
-(the compaction pass above). The frontier therefore grows forward as the
+(the compaction pass above). Capped or stubbed old tool-call inputs (0.2.26)
+are committed too, as `kind: "input"` entries keyed `input:<callID>` whose
+text is the JSON input, so a later request cannot flip the prefix back to the
+raw argument. Input entries are limited to 256 KiB of JSON; larger values are
+left untouched. The frontier therefore grows forward as the
 conversation grows, instead of being recomputed from scratch. The ledger resets
 when the request stops extending the same history: the first tool-call id
 changes (host compaction replaced the prefix) or the message count drops (the

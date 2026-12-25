@@ -8,7 +8,9 @@ const DEFAULT_MAX_SESSIONS = 64
 const MAX_ENTRIES = 5_000
 const MAX_ID_CHARS = 200
 const MAX_TEXT_CHARS = 16_384
+const MAX_INPUT_TEXT_CHARS = 262_144
 const MAX_TOTAL_TEXT_CHARS = 4_000_000
+export const MAX_INPUT_REWRITE_CHARS = MAX_INPUT_TEXT_CHARS
 
 interface PersistedRewrite {
   readonly id: string
@@ -61,8 +63,16 @@ export function parseLedger(value: unknown): SessionLedger | undefined {
 
     const { id, kind, text } = entry
     if (typeof id !== "string" || id.length === 0 || id.length > MAX_ID_CHARS) continue
-    if (kind !== "truncated" && kind !== "duplicate") continue
-    if (typeof text !== "string" || text.length === 0 || text.length > MAX_TEXT_CHARS) continue
+    if (kind !== "truncated" && kind !== "duplicate" && kind !== "input") continue
+    if (typeof text !== "string" || text.length === 0) continue
+    if (text.length > (kind === "input" ? MAX_INPUT_TEXT_CHARS : MAX_TEXT_CHARS)) continue
+    if (kind === "input") {
+      try {
+        JSON.parse(text)
+      } catch {
+        continue
+      }
+    }
 
     rewrites.set(id, { kind, text })
     totalChars += text.length

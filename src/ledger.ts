@@ -5,7 +5,7 @@ import type { RequestMessage } from "./types.js"
  * request is byte-identical even if the estimation options changed.
  */
 export interface LedgerRewrite {
-  readonly kind: "truncated" | "duplicate"
+  readonly kind: "truncated" | "duplicate" | "input"
   readonly text: string
 }
 

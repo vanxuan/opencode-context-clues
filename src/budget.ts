@@ -1383,6 +1383,22 @@ function collapseDuplicates(
   return { count, saved }
 }
 
+const INPUT_LEDGER_PREFIX = "input:"
+/** Matches MAX_INPUT_REWRITE_CHARS in ledger-store; keep both in sync. */
+const MAX_INPUT_REWRITE_CHARS = 262_144
+
+function inputLedgerKey(id: string): string {
+  return `${INPUT_LEDGER_PREFIX}${id}`
+}
+
+function parsePersistedInput(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
 /** Re-apply committed rewrites so the request prefix does not drift. */
 function applyLedger(
   messages: readonly RequestMessage[],
@@ -1396,9 +1412,23 @@ function applyLedger(
 
   for (const message of messages) {
     for (const part of partsOf(message.content)) {
+      if (isRecord(part) && part.type === "tool-call") {
+        const id = typeof part.id === "string" ? part.id : undefined
+        if (!id) continue
+        const rewrite = ledger.get(inputLedgerKey(id))
+        if (!rewrite || rewrite.kind !== "input") continue
+        const parsed = parsePersistedInput(rewrite.text)
+        if (parsed === undefined) continue
+        const oldTokens = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
+        part.input = parsed
+        const newTokens = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
+        applied += 1
+        saved += oldTokens - newTokens
+        continue
+      }
       if (!isToolResultPart(part)) continue
       const rewrite = ledger.get(part.id)
-      if (!rewrite) continue
+      if (!rewrite || rewrite.kind === "input") continue
 
       const oldTokens = estimateTokens(part.result, input.charsPerToken, input.denseCharsPerToken)
       part.result = replacementResult(part.result, rewrite.text)
@@ -1609,11 +1639,21 @@ function stubOldToolInputs(
       if (isNonStubTool(part.name)) continue
       if (isToolCallProtected(typeof part.name === "string" ? part.name : "", part.input, input.protection, typeof part.namespace === "string" ? part.namespace : undefined)) continue
 
+      if (ledger.get(inputLedgerKey(id))?.kind === "input") continue
       const before = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
       if (before <= 8) continue
+      const raw = JSON.stringify(part.input)
+      if (raw === undefined) continue
       if (!stubToolInput(part.input)) continue
       const after = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
       if (after >= before) continue
+      const serialized = JSON.stringify(part.input)
+      if (serialized === undefined || serialized.length > MAX_INPUT_REWRITE_CHARS) {
+        part.input = parsePersistedInput(raw)
+        continue
+      }
+      part.input = parsePersistedInput(serialized)
+      ledger.set(inputLedgerKey(id), { kind: "input", text: serialized })
       count += 1
       saved += before - after
     }
@@ -1642,13 +1682,23 @@ function capToolCallInputs(
       if (!isRecord(part) || part.type !== "tool-call") continue
       const id = typeof part.id === "string" ? part.id : undefined
       if (!id || !ledger.has(id)) continue
+      if (ledger.get(inputLedgerKey(id))?.kind === "input") continue
 
       const before = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
       if (before <= cap) continue
+      const raw = JSON.stringify(part.input)
+      if (raw === undefined) continue
       if (capInputStrings(part.input, maxChars) === 0) continue
 
       const after = estimateTokens(part.input, input.charsPerToken, input.denseCharsPerToken)
       if (after >= before) continue
+      const serialized = JSON.stringify(part.input)
+      if (serialized === undefined || serialized.length > MAX_INPUT_REWRITE_CHARS) {
+        part.input = parsePersistedInput(raw)
+        continue
+      }
+      part.input = parsePersistedInput(serialized)
+      ledger.set(inputLedgerKey(id), { kind: "input", text: serialized })
       count += 1
       saved += before - after
     }
@@ -1851,16 +1901,16 @@ export function fitContext(input: FitContextInput): FitContextResult {
           currentTokens -= trimmed.saved
         }
 
-        if (currentTokens > input.availableTokens && (input.maxToolInputTokens ?? 0) > 0) {
-          const capped = capToolCallInputs(messages, protectedFrom, input)
-          inputsTrimmed = capped.count
-          currentTokens -= capped.saved
-        }
-
         if (input.stubOldToolInputs === true && currentTokens > input.availableTokens) {
           const stubbed = stubOldToolInputs(messages, protectedFrom, input)
           inputsStubbed = stubbed.count
           currentTokens -= stubbed.saved
+        }
+
+        if (currentTokens > input.availableTokens && (input.maxToolInputTokens ?? 0) > 0) {
+          const capped = capToolCallInputs(messages, protectedFrom, input)
+          inputsTrimmed = capped.count
+          currentTokens -= capped.saved
         }
 
         if (currentTokens > input.availableTokens) {

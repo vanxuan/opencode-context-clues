@@ -4,6 +4,29 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.26 - 2026-12-25
+
+- **Commit tool-call input caps to the session ledger.** In the long
+  `ses_d5e067c0effe6y8tEJQBFHC3T3` run after 0.2.25 switched on
+  `maxToolInputTokens`, `inputsTrimmed` announced a fresh cap on request after
+  request (e.g. 97 at 08:25:02Z, then 0, then back to 97) because
+  `capToolCallInputs` mutated the outgoing requests without recording the
+  rewrite. The next request started from the host's raw input again, re-counted
+  the cap, and flipped the cached prefix whenever the request's budget state
+  changed (`reapplied` stayed at the result stub count). Input caps (and
+  `stubOldToolInputs` stubs) here use `kind: "input"` ledger entries keyed
+  `input:<callID>`; `applyLedger` re-applies them on later requests, the cap
+  skips already-committed calls, and the cap runs after `stubOldToolInputs`
+  so the last-resort marker is preferred. `ledgerStore.save` is now also
+  triggered by `inputsTrimmed`/`inputsStubbed`, and `ledger-store.ts` accepts
+  `kind: "input"` JSON text up to 256 KiB per entry. Serialized capped inputs
+  larger than that are left untouched rather than committed. This also stops
+  the repeated "tightened old tool results" lines in the long run from
+  misreporting an input cap change as a new rewrite.
+- Validation: 204 tests pass on Node 24.23.0, typecheck clean; the new
+  `stub-inputs.test.ts` case verifies the cap survives a later request with a
+  large budget and a tight follow-up without recounting or flipping.
+
 ## 0.2.25 - 2026-12-25
 
 - **Drop mixed prose slash lists from query paths.** The 2026-12-25 Magento
