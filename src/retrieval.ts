@@ -122,11 +122,23 @@ const PROSE_PATH_WORDS = new Set([
   "non-browser", "browser", "template", "templates", "js", "css", "layout",
   "layouts", "html", "php", "integration", "unit", "e2e", "test", "tests",
   "north", "south", "central", "northern", "southern", "eastern", "western",
+  "db", "database", "native", "business", "rule", "rules", "region", "regions",
+  "select", "cart", "carts",
 ])
 
+function isProsePathSegment(segment: string): boolean {
+  const lower = segment.toLowerCase()
+  if (PROSE_PATH_WORDS.has(lower)) return true
+  const words = segment
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+  return words.length >= 2 && words.every((word) => PROSE_PATH_WORDS.has(word))
+}
+
 function isGenericProseList(segments: readonly string[]): boolean {
-  return segments.length >= 2
-    && segments.every((segment) => PROSE_PATH_WORDS.has(segment.toLowerCase()))
+  return segments.length >= 2 && segments.every(isProsePathSegment)
 }
 
 /**

@@ -4,6 +4,23 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.25 - 2026-12-25
+
+- **Drop mixed prose slash lists from query paths.** The 2026-12-25 Magento
+  window on 0.2.24 (239 requests; 138 debug, 54 `tightened context`, 47
+  `tightened old tool results`, 1 warn, 6 over-budget before auto-compaction)
+  showed `DB/API/browser` in 22 requests (from the SWA-654 compaction summary's
+  closeout line), `Business-rule/region/SelectCart` in 3, and
+  `API/CLI/queue/native` in 3 (from `.opencode/commands/web-feature-test.md`).
+  Existing `isGenericProseList` required every segment to be a single generic
+  word, so compound prose segments slipped through. Each segment is now split
+  on punctuation/camelCase and accepted as prose when all its words are generic
+  area/technology terms; the vocabulary also covers `db`, `native`, `business`,
+  `rule`, `region`, and `cart` lists. Real module paths with a code-like segment
+  (`ACFC/Magento/BFF`, `src/app/core.ts`) are unaffected.
+- Validation: 203 tests pass on Node 24.23.0, typecheck clean; the new
+  `retrieval.test.ts` case failed on 0.2.24 with all three prose lists active.
+
 ## 0.2.24 - 2026-12-24
 
 - **2026-12-24 log analysis (0.2.22/0.2.23).** 0.2.22 validation succeeded:

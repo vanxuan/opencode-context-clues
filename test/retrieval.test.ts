@@ -299,6 +299,24 @@ test("buildQuery drops generic slash lists from compaction summaries", () => {
   ])
 })
 
+test("buildQuery drops mixed prose lists from summaries and command templates", () => {
+  const query = buildQuery(
+    [
+      userMessage(
+        "Produce final closeout report with tested flows, DB/API/browser evidence, and runtime health. "
+          + "Cover Business-rule/region/SelectCart regression and mark non-browser layers "
+          + "(API/CLI/queue/native unit tests) as NOT RUN. Real file: "
+          + "/var/www/html/ecom-headless/.opencode/plans/SWA-557-impact-test-cases.md",
+      ),
+    ],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [
+    "/var/www/html/ecom-headless/.opencode/plans/SWA-557-impact-test-cases.md",
+  ])
+})
+
 test("buildQuery strips a host prefix from a container path reference", () => {
   const query = buildQuery(
     [userMessage("analyze /tmp/context-clues.log in container magento, same as magento:/tmp/context-clues.log")],
