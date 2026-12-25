@@ -2,7 +2,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![node](https://img.shields.io/badge/node-%3E%3D20-informational)](package.json)
-[![tests](https://img.shields.io/badge/tests-166%20passing-brightgreen)](test)
+[![tests](https://img.shields.io/badge/tests-207%20passing-brightgreen)](test)
 
 A per-call context governor for [OpenCode 2](https://opencode.ai). It measures
 the outgoing model request and tightens old tool results, reasoning, and
@@ -46,9 +46,13 @@ For every model dispatch it:
 
 1. Resolves the model's usable input window.
 2. Reserves space for the response and a safety margin.
-3. Applies `softCeiling` (or the model-specific `softCeilings` override), so the request is capped well below the model window.
+3. Reports `softCeiling` (or the model-specific `softCeilings` override) as a
+   target. By default (`softCeilingMode: "advisory"`) the request is only
+   capped at the hard model limit, keeping context intact for agent
+   effectiveness; set `softCeilingMode: "enforce"` to also trim down to the
+   soft ceiling.
 4. Estimates the fixed system and tool-definition cost.
-5. When over budget, collapses older copies of identical tool calls, then
+5. When over the effective ceiling, collapses older copies of identical tool calls, then
    truncates a batch of old tool-result values until the request fits with a
    small headroom.
 6. In `last-resort` mode, also replaces old reasoning and finally caps an
@@ -77,7 +81,12 @@ target and size `safetyTokens` for the worst case. An optional
 JSON, source-map, minified-code, and punctuation-heavy tool output while leaving
 prose at `charsPerToken`. `softSafetyTokens` adds a safety margin to the soft
 ceiling itself; `outputReserve` and `safetyTokens` apply only to the hard
-ceiling. The debug line carries
+ceiling. In the default `advisory` mode the soft ceiling is diagnostic only:
+every request line carries `softExcessTokens` and `overSoftCeiling` so soft
+drift stays visible, while trimming and auto-compaction only react to
+`ceiling`/`overBudget`, which use the hard limit. Set `softCeilingMode:
+"enforce"` for the previous behavior where requests were capped well below
+the model window. The debug line carries
 `fixed`, `messages`, `systemParts`, and `toolCount` to show which side drifted;
 lower `charsPerToken` for code-heavy projects, raise it when a session is
 trimmed well below the provider's reported prompt.
@@ -118,7 +127,8 @@ to 03:36 (actual prompt 209,175).
 | --- | --- | --- |
 | `enabled` | `true` | Register the context hook. |
 | `mode` | `"enforce"` | `enforce` mutates the outgoing request; `observe` only measures and logs. |
-| `softCeiling` | `150000` | Soft token ceiling for the whole request. |
+| `softCeilingMode` | `"advisory"` | `advisory` keeps the soft ceiling as a reported target and enforces only the hard model limit so old context stays intact; `enforce` also trims requests down to the soft ceiling. |
+| `softCeiling` | `150000` | Soft token ceiling target for the whole request. |
 | `softCeilings` | `{}` | Per-model overrides keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `softCeiling`. |
 | `outputReserve` | `16384` | Tokens reserved for the response. |
 | `safetyTokens` | `8192` | Extra room for estimation error and provider overhead on the hard ceiling. |
@@ -205,7 +215,10 @@ recent tool results, tool-call inputs, assistant and user text, reasoning,
 committed placeholders, and structural overhead. The categories sum to the
 post-prune message estimate (`afterTokens`); adding `fixed` gives the whole
 request. `ceilingKind` distinguishes a soft-ceiling miss from a hard-ceiling
-miss; the former logs at `info`, the latter at `warn`.
+miss; in `softCeilingMode: "enforce"` the former logs at `info`, the latter at
+`warn`. In the default `advisory` mode `ceiling` is the hard limit and
+`softCeilingMode`, `overSoftCeiling`, and `softExcessTokens` report the soft
+target separately.
 
 The regular truncation sweep fills a headroom instead of stopping at the
 exact deficit. Truncation rewrites the *oldest* eligible result, so each new
@@ -520,9 +533,11 @@ MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 - The budget is intentionally enforced on the outgoing request only. Persisted
   history is unchanged, so the next call can make a different decision.
-- The default ceiling is much lower than a 1M-token model window. Raise it when
-  a task genuinely needs a long working set; lower it when latency or cost
-  matters more than breadth.
+- By default the soft ceiling (much lower than a 1M-token model window) is
+  advisory: it is measured on every line but only the hard model limit trims
+  context. Switch `softCeilingMode` to `enforce` and raise or lower
+  `softCeiling` when latency or cost matters more than long-context
+  effectiveness.
 - Tool output is the largest source of avoidable context. Prefer narrow
   commands, `read` with offset/limit, and `grep` with limits.
 - `keepRecentMessages` alone is a count, not a size bound. When the last few

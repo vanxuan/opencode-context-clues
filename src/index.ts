@@ -130,6 +130,7 @@ export type {
   Registration,
   RetrievalMode,
   SessionContextEvent,
+  SoftCeilingMode,
   ToolCallInfo,
   ToolCallPart,
 } from "./types.js"
@@ -290,7 +291,13 @@ export default Plugin.define({
 
         const softAvailable = effectiveSoftCeiling - fixed
         const hardAvailable = hardCeiling - fixed
-        const ceilingKind: "soft" | "hard" = hardAvailable <= softAvailable ? "hard" : "soft"
+        // In the default advisory mode the soft ceiling is only reported; the
+        // request is trimmed against the hard model limit so context stays
+        // intact for agent effectiveness.
+        const softEnforced = options.softCeilingMode === "enforce"
+        const ceilingKind: "soft" | "hard" = !softEnforced || hardAvailable <= softAvailable
+          ? "hard"
+          : "soft"
 
         const beforeTokens = estimateMessages(
           event.messages,
@@ -480,6 +487,8 @@ export default Plugin.define({
 
         const totalTokens = fixed + afterTokens
         const excessTokens = Math.max(0, totalTokens - ceiling)
+        const softExcessTokens = Math.max(0, totalTokens - effectiveSoftCeiling)
+        const overSoftCeiling = softExcessTokens > 0
         const reasoningTrim = reasoningEligible > 0 || reasoningSkipped > 0
           ? {
               reasoningTrim: {
@@ -501,8 +510,11 @@ export default Plugin.define({
           input,
           ceiling,
           ceilingKind,
+          softCeilingMode: options.softCeilingMode,
           softCeiling: selectedSoftCeiling,
           softSafetyTokens: options.softSafetyTokens,
+          overSoftCeiling,
+          softExcessTokens,
           fixed,
           available,
           beforeTokens,
@@ -574,8 +586,11 @@ export default Plugin.define({
             input,
             ceiling,
             ceilingKind,
+            softCeilingMode: options.softCeilingMode,
             softCeiling: selectedSoftCeiling,
             softSafetyTokens: options.softSafetyTokens,
+            overSoftCeiling,
+            softExcessTokens,
             fixed,
             available,
             beforeTokens,
@@ -726,6 +741,7 @@ export default Plugin.define({
       projectID: ctx.location.project.id,
       directory: ctx.location.directory,
       mode: options.mode,
+      softCeilingMode: options.softCeilingMode,
       softCeiling: options.softCeiling,
       softCeilings: options.softCeilings,
       charsPerToken: options.charsPerToken,

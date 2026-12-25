@@ -72,9 +72,70 @@ function eventFor(sessionID: string, text: string): SessionContextEvent {
   }
 }
 
+function toolEvent(sessionID: string, text: string): SessionContextEvent {
+  return {
+    ...eventFor(sessionID, ""),
+    messages: [
+      { role: "assistant", content: [{ type: "tool-call", id: "call_1", name: "shell", input: { command: "cat big" } }] },
+      { role: "tool", content: [{ type: "tool-result", id: "call_1", name: "shell", result: { type: "text", value: text } }] },
+      { role: "user", content: [{ type: "text", text: "continue" }] },
+    ],
+  }
+}
+
+test("advisory soft ceiling leaves context intact between soft and hard limits", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    autoCompactAfterCalls: 2,
+    autoCompactCooldownSeconds: 300,
+    truncateToolResults: true,
+    trimReasoning: "last-resort",
+  })
+  t.after(cleanup)
+
+  const big = "y".repeat(20_000)
+  for (let index = 0; index < 3; index += 1) {
+    const event = toolEvent("ses_advisory", big)
+    await host.contextHook(event)
+    const result = (event.messages[1]!.content as { result: { value: string } }[])[0]!
+    assert.equal(result.result.value, big)
+    assert.equal((event.messages[2]!.content as { text: string }[])[0]!.text, "continue")
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, [])
+})
+
+test("advisory soft ceiling still enforces the hard model limit", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 1,
+    minToolResultTokens: 10,
+    truncateToolResults: true,
+  })
+  t.after(cleanup)
+
+  const huge = "z".repeat(900_000)
+  const event = toolEvent("ses_advisory_hard", huge)
+  await host.contextHook(event)
+  const result = (event.messages[1]!.content as { result: { value: string } }[])[0]!
+  assert.notEqual(result.result.value, huge)
+  assert.match(result.result.value, /context-clues/)
+})
+
 test("requests host compaction after sustained over-budget calls and respects cooldown", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",
+    softCeilingMode: "enforce",
     logLevel: "silent",
     softCeiling: 1_000,
     outputReserve: 0,
@@ -107,6 +168,7 @@ test("requests host compaction after sustained over-budget calls and respects co
 test("requests compaction earlier when trailing assistant turns are all tool calls", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",
+    softCeilingMode: "enforce",
     logLevel: "silent",
     softCeiling: 1_000,
     outputReserve: 0,
@@ -148,6 +210,7 @@ test("requests compaction earlier when trailing assistant turns are all tool cal
 test("does not request compaction when the setting is zero", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",
+    softCeilingMode: "enforce",
     logLevel: "silent",
     softCeiling: 1_000,
     outputReserve: 0,
@@ -168,6 +231,7 @@ test("does not request compaction when the setting is zero", async (t) => {
 test("honors the cooldown when a compaction request fails", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",
+    softCeilingMode: "enforce",
     logLevel: "silent",
     softCeiling: 1_000,
     outputReserve: 0,
@@ -188,6 +252,7 @@ test("honors the cooldown when a compaction request fails", async (t) => {
 test("degrades cleanly when the host cannot compact", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",
+    softCeilingMode: "enforce",
     logLevel: "silent",
     softCeiling: 1_000,
     outputReserve: 0,

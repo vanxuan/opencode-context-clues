@@ -2,6 +2,8 @@ export type LogLevel = "silent" | "error" | "info" | "debug"
 
 /** `enforce` mutates the outgoing request; `observe` only logs measurements. */
 export type ContextMode = "enforce" | "observe"
+/** `advisory` (default) keeps the soft ceiling as a target but only enforces the hard model limit. */
+export type SoftCeilingMode = "advisory" | "enforce"
 
 /** Phase 1: `off` or `shadow` (capture, index, rank, but never inject). */
 export type RetrievalMode = "off" | "shadow"
@@ -19,6 +21,12 @@ export interface Options {
   readonly enabled: boolean
   /** Whether budget violations are enforced or only reported. */
   readonly mode: ContextMode
+  /**
+   * `advisory` (default) logs the soft ceiling as a target but enforces only
+   * the hard model limit, preserving context for agent effectiveness.
+   * `enforce` trims down to the soft ceiling as well.
+   */
+  readonly softCeilingMode: SoftCeilingMode
   /** Soft ceiling for the whole outgoing request, in estimated tokens. */
   readonly softCeiling: number
   /**

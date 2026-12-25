@@ -1,4 +1,4 @@
-import type { ContextMode, LogLevel, Options, ReasoningTrimMode, RetrievalMode } from "./types.js"
+import type { ContextMode, LogLevel, Options, ReasoningTrimMode, RetrievalMode, SoftCeilingMode } from "./types.js"
 
 const DEFAULT_PROTECTED_TOOLS = Object.freeze([
   "task",
@@ -20,6 +20,7 @@ const DEFAULT_DEDUPE_TOOLS = Object.freeze(["read", "grep", "glob", "list"])
 export const DEFAULT_OPTIONS: Options = Object.freeze({
   enabled: true,
   mode: "enforce",
+  softCeilingMode: "advisory",
   softCeiling: 150_000,
   softCeilings: Object.freeze({}),
   outputReserve: 16_384,
@@ -64,6 +65,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
 
 const LOG_LEVELS: readonly LogLevel[] = ["silent", "error", "info", "debug"]
 const MODES: readonly ContextMode[] = ["enforce", "observe"]
+const SOFT_CEILING_MODES: readonly SoftCeilingMode[] = ["advisory", "enforce"]
 const RETRIEVAL_MODES: readonly RetrievalMode[] = ["off", "shadow"]
 const REASONING_TRIM_MODES: readonly ReasoningTrimMode[] = ["off", "last-resort"]
 
@@ -160,16 +162,17 @@ export function resolveCeiling(
   options: Pick<
     Options,
     "softCeiling" | "softCeilings" | "outputReserve" | "safetyTokens" | "softSafetyTokens"
-  >,
+  > & { softCeilingMode?: SoftCeilingMode },
 ): { hardCeiling: number; selectedSoftCeiling: number; softCeiling: number; ceiling: number } {
   const hardCeiling = input - options.outputReserve - options.safetyTokens
   const selectedSoftCeiling = softCeilingFor(options, providerID, modelID)
   const softCeiling = Math.max(0, selectedSoftCeiling - options.softSafetyTokens)
+  const softCeilingMode = options.softCeilingMode ?? "advisory"
   return {
     hardCeiling,
     selectedSoftCeiling,
     softCeiling,
-    ceiling: Math.min(softCeiling, hardCeiling),
+    ceiling: softCeilingMode === "enforce" ? Math.min(softCeiling, hardCeiling) : hardCeiling,
   }
 }
 
@@ -182,6 +185,11 @@ export function parseOptions(raw: unknown): Options {
   return {
     enabled: boolean(input.enabled, DEFAULT_OPTIONS.enabled),
     mode: enumeration(input.mode, MODES, DEFAULT_OPTIONS.mode),
+    softCeilingMode: enumeration(
+      input.softCeilingMode,
+      SOFT_CEILING_MODES,
+      DEFAULT_OPTIONS.softCeilingMode,
+    ),
     softCeiling: integer(input.softCeiling, DEFAULT_OPTIONS.softCeiling, 1, 2_000_000),
     softCeilings: positiveNumberMap(input.softCeilings, 100),
     outputReserve: integer(input.outputReserve, DEFAULT_OPTIONS.outputReserve, 0, 1_000_000),

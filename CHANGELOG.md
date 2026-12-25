@@ -4,6 +4,26 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.2.27 - 2026-12-25
+
+- **Make the soft ceiling advisory by default (`softCeilingMode`).** Field
+  sessions showed the aggressive soft-ceiling passes (truncating old tool
+  results, stubbing reasoning, capping tool inputs, auto-compaction) firing
+  hundreds of times in one long run and hurting agent effectiveness. The new
+  `softCeilingMode` option defaults to `"advisory"`: `softCeiling`/
+  `softCeilings`/`softSafetyTokens` remain measured and reported, while
+  `ceiling` and `overBudget` use the hard model limit
+  (`input - outputReserve - safetyTokens`), so requests between the soft and
+  hard limits keep their full context. Every request and over-budget line now
+  carries `softCeilingMode`, `overSoftCeiling`, and `softExcessTokens`;
+  `enabled` logs the mode. Setting `softCeilingMode: "enforce"` restores the
+  previous behavior where the soft ceiling also triggers trimming and
+  auto-compaction.
+- Validation: 207 tests pass on Node 24.23.0, typecheck clean; new
+  `options.test.ts` cases cover advisory/enforce resolution and
+  `auto-compact.test.ts` cases verify context between soft and hard limits is
+  left intact and does not compact while a real hard-limit overrun still trims.
+
 ## 0.2.26 - 2026-12-25
 
 - **Commit tool-call input caps to the session ledger.** In the long
