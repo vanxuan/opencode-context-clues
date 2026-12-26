@@ -38,6 +38,8 @@ interface PersistedRetrieval {
   readonly chunks: readonly PersistedChunk[]
   readonly seenChunkIds?: readonly string[]
   readonly seenHashes?: readonly string[]
+  readonly shadowSeenChunkIds?: readonly string[]
+  readonly shadowSeenHashes?: readonly string[]
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -90,6 +92,8 @@ export function serializeRetrieval(state: RetrievalState): PersistedRetrieval {
     })),
     ...(state.seenChunkIds.length > 0 ? { seenChunkIds: [...state.seenChunkIds] } : {}),
     ...(state.seenHashes.length > 0 ? { seenHashes: [...state.seenHashes] } : {}),
+    ...(state.shadowSeenChunkIds.length > 0 ? { shadowSeenChunkIds: [...state.shadowSeenChunkIds] } : {}),
+    ...(state.shadowSeenHashes.length > 0 ? { shadowSeenHashes: [...state.shadowSeenHashes] } : {}),
   }
 }
 
@@ -127,6 +131,8 @@ export function parseRetrieval(value: unknown): RetrievalState | undefined {
   const firstCallId = stringValue(value.firstCallId, MAX_ID_CHARS)
   const seenChunkIds = recentStrings(value.seenChunkIds, MAX_ID_CHARS, MAX_SEEN_CHUNK_IDS)
   const seenHashes = recentStrings(value.seenHashes, MAX_HASH_CHARS, MAX_SEEN_HASHES)
+  const shadowSeenChunkIds = recentStrings(value.shadowSeenChunkIds, MAX_ID_CHARS, MAX_SEEN_CHUNK_IDS)
+  const shadowSeenHashes = recentStrings(value.shadowSeenHashes, MAX_HASH_CHARS, MAX_SEEN_HASHES)
 
   return {
     chunks,
@@ -134,6 +140,8 @@ export function parseRetrieval(value: unknown): RetrievalState | undefined {
     messageCount,
     seenChunkIds,
     seenHashes,
+    shadowSeenChunkIds,
+    shadowSeenHashes,
     ...(firstCallId !== undefined ? { firstCallId } : {}),
   }
 }

@@ -4,6 +4,34 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.4.1 - 2026-12-26
+
+- **Query path hygiene from the 0.4.0 host window.** Host logs showed noisy
+  anchors consuming the eight-path query budget: legacy wiki bookkeeping
+  (`.opencode/wiki/index.md`, `log.md`, bare `index.md`), title-case prose
+  lists (`Gas/Food/Coffee/Restrooms`, `Status/Verified/Bugs/Blockers`),
+  `media/base64/tool-call` promoted to `/media/...`, a split Windows home
+  directory (`C:/Users/DoVanXuan` plus `SeniorDeve/AppData/...`), and backup
+  artifacts (`ecom-headless-wiki-log.md.bak`). Parenthesized path segments
+  are preserved with balanced trailing prose parentheses stripped; bookkeeping
+  names, backup extensions, home-root/ancestor paths, and title-case slash
+  prose are dropped; slashless promotion is limited to unambiguous roots
+  (`var`, `home`, `usr`, `etc`, `tmp`, `users`, `softs`, `workspace`, ...)
+  instead of repository-like names (`media`, `lib`, `bin`, `dev`, `run`,
+  `sys`). Real project docs such as `/repo/docs/index.md` and acronym paths
+  such as `ACFC/Magento/BFF` still pass.
+- **Shadow `wouldInjectTokens` mirrors the inject plan.** Shadow mode now runs
+  the same evidence planning as injection: pressure gate, seen/present
+  filtering, evidence wrapper and message envelope estimate, the
+  `retrievalMaxInjectTokens` cap (default 800), and remaining budget headroom.
+  The shadow report adds `pressure`; an under-budget request reports
+  `wouldInjectTokens: 0` while still listing candidate hits. Simulated
+  pressure injections persist separate `shadowSeenChunkIds`/`shadowSeenHashes`
+  fields so repeated requests no longer recount the same chunks (the 0.4.0
+  window had 19 repeats of one 4-chunk set), without poisoning the real inject
+  seen set if injection is later enabled.
+- Validation: 268 tests passing, typecheck clean.
+
 ## 0.4.0 - 2026-12-26
 
 - **Opt-in phase-2 retrieval injection (`retrievalMode: "inject"`).** Shadow

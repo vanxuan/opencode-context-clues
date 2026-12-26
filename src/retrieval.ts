@@ -147,9 +147,15 @@ function isGenericProseList(segments: readonly string[]): boolean {
  * Broad candidate matcher: any multi-segment slash path, or a bare filename
  * with a known extension. Candidates are validated before they become boost
  * paths; text is sanitized whether or not the candidate is plausible.
+ *
+ * A segment may contain parentheses after its first character because the
+ * Windows host user directory is `C:/Users/DoVanXuan(SeniorDeve`; splitting at
+ * `(` produced two bogus anchors (`C:/Users/DoVanXuan` and
+ * `SeniorDeve/AppData/Local/Temp/...`) on 29-72 requests in the 0.4.0 window.
  */
+const PATH_SEGMENT = String.raw`[\w.@:+\-][\w.@:+()\-]*`
 const PATH_CANDIDATE = new RegExp(
-  String.raw`(?:~[\\/]|[\\/]?)(?:[\w.@:+-]+[\\/])+[\w.@:+-]+|[\w-]+\.(?:${FILE_EXTENSIONS.join("|")})\b(?::\d+(?:[-+:]\d+)*\+?)?`,
+  String.raw`(?:~[\\/]|[\\/]?)(?:${PATH_SEGMENT}[\\/])+${PATH_SEGMENT}|[\w-]+\.(?:${FILE_EXTENSIONS.join("|")})\b(?::\d+(?:[-+:]\d+)*\+?)?`,
   "g",
 )
 
@@ -165,7 +171,19 @@ const PATH_SUFFIX = /(?::\d+(?:[-+:]\d+)*\+?)$/
  * actual file path instead of a path no chunk can match.
  */
 function stripPathDecoration(value: string): string {
-  return value.replace(/[.:]+$/, "").replace(PATH_SUFFIX, "").replace(/[.:]+$/, "")
+  const trim = (text: string): string =>
+    text.replace(/[.:]+$/, "").replace(PATH_SUFFIX, "").replace(/[.:]+$/, "")
+  let result = trim(value)
+  // Very old Windows user directories contain an unmatched `(`; a path
+  // wrapped in prose parentheses gains a balanced trailing `)`. Keep balanced
+  // parentheses inside the path and strip only unmatched trailing closers.
+  while (result.endsWith(")")) {
+    const opens = (result.match(/\(/g) ?? []).length
+    const closes = (result.match(/\)/g) ?? []).length
+    if (closes <= opens) break
+    result = trim(result.slice(0, -1))
+  }
+  return result
 }
 
 /**
@@ -222,6 +240,43 @@ const KNOWN_ROOTS = new Set([
   "bin", "sbin", "lib", "boot", "snap",
 ])
 
+/**
+ * Roots that are safe to promote when prose omits a leading slash (`var/www`,
+ * `home/user`). Common repository directory names such as `lib`, `bin`, `dev`,
+ * `media`, `run`, and `sys` are intentionally excluded: promoting
+ * `media/base64/tool-call` turned a documentation phrase into an absolute
+ * `/media/...` anchor on 43 requests in the 0.4.0 window.
+ */
+const PROMOTE_ROOTS = new Set([
+  "var", "home", "usr", "etc", "tmp", "users", "softs", "workspace",
+  "private", "volumes", "applications", "library",
+])
+
+/** Backup/editor artifacts are never project anchors (`ecom-headless-wiki-log.md.bak`). */
+const BACKUP_EXTENSIONS = new Set(["bak", "orig", "tmp", "swp", "old"])
+
+/** Legacy wiki bookkeeping files are not content records or useful anchors. */
+function isBookkeepingPath(value: string): boolean {
+  const normalized = normalizePath(value).toLowerCase()
+  if (normalized === "index.md" || normalized === "log.md") return true
+  return /(?:^|\/)\.opencode\/wiki\/(?:index|log)\.md$/.test(normalized)
+}
+
+function isBackupPath(value: string): boolean {
+  const extension = /\.([a-z0-9]+)$/i.exec(normalizePath(value))?.[1]?.toLowerCase()
+  return extension !== undefined && BACKUP_EXTENSIONS.has(extension)
+}
+
+/** A user's home directory (or one of its ancestors) is too broad to anchor. */
+function isHomeRootPath(value: string): boolean {
+  const home = homeDirectory()
+  if (!home) return false
+  const fold = (text: string): string => (process.platform === "win32" ? text.toLowerCase() : text)
+  const normalized = fold(normalizePath(value).replace(/\/+$/, ""))
+  const homeValue = fold(home)
+  return homeValue === normalized || homeValue.startsWith(`${normalized}/`)
+}
+
 /** Relative refs that are git remote/branch names, not working-tree paths. */
 const GIT_REMOTE_PREFIXES = new Set(["origin", "upstream", "refs", "remotes"])
 
@@ -250,6 +305,13 @@ export interface RetrievalState {
   seenChunkIds: string[]
   /** Content hashes of injected chunks, so identical text under a new id is not repeated. */
   seenHashes: string[]
+  /**
+   * Shadow-mode repeats: chunks the shadow simulation would have injected
+   * under pressure. Kept separate from `seen*` so switching from shadow to
+   * inject never suppresses evidence the model has not actually seen.
+   */
+  shadowSeenChunkIds: string[]
+  shadowSeenHashes: string[]
 }
 
 export interface RetrievalQuery {
@@ -312,6 +374,8 @@ export interface RetrievalLimits {
 
 export interface RetrievalShadow {
   readonly mode: "shadow"
+  /** Whether inject mode would have been under pressure on this request. */
+  readonly pressure: boolean
   readonly gated: boolean
   readonly terms: readonly string[]
   readonly paths: readonly string[]
@@ -373,6 +437,7 @@ function isPlausiblePath(value: string): boolean {
 
   const extension = /\.([a-z0-9]+)$/i.exec(normalized)?.[1]?.toLowerCase()
   if (extension && MEDIA_EXTENSIONS.has(extension)) return false
+  if (extension && BACKUP_EXTENSIONS.has(extension)) return false
   if (extension && (FILE_EXTENSIONS as readonly string[]).includes(extension)) return true
 
   const segments = normalized.split("/").filter(Boolean)
@@ -399,6 +464,10 @@ function isPlausiblePath(value: string): boolean {
     if (segments.every((segment) => segment.length <= 1)) return false
     if (/\/etc$/i.test(normalized)) return false
     if (isGenericProseList(segments)) return false
+    // Title-case slash lists (`Gas/Food/Coffee/Restrooms`,
+    // `Status/Verified/Bugs/Blockers`) are prose labels, not directories.
+    // Acronym paths such as `ACFC/Magento/BFF` still pass via all-caps parts.
+    if (segments.every((segment) => /^[A-Z][a-z]+$/.test(segment))) return false
     if (!segments.some((segment) => /[A-Z_]/.test(segment) || /^\.[^/]+/.test(segment))) return false
   }
 
@@ -417,7 +486,7 @@ function normalizeExtractedPath(value: string): string {
   if (normalized.startsWith("/")) return normalized
 
   const first = normalized.split("/")[0] ?? ""
-  return KNOWN_ROOTS.has(first) ? `/${normalized}` : normalized
+  return PROMOTE_ROOTS.has(first) ? `/${normalized}` : normalized
 }
 
 function extractPaths(text: string): string[] {
@@ -528,6 +597,8 @@ export function createRetrievalState(
     messageCount,
     seenChunkIds: [],
     seenHashes: [],
+    shadowSeenChunkIds: [],
+    shadowSeenHashes: [],
     ...(firstCallId !== undefined ? { firstCallId } : {}),
   }
 }
@@ -759,7 +830,7 @@ export function buildQuery(
 
   const addPath = (path: string): void => {
     if (!path || /^\.+$/.test(path) || path === "/") return
-    if (isMediaPath(path)) return
+    if (isMediaPath(path) || isBackupPath(path) || isBookkeepingPath(path) || isHomeRootPath(path)) return
     if (!includeDependencyPaths && isDependencyPath(path)) {
       dependencyPathsExcluded += 1
       return
@@ -1029,9 +1100,12 @@ export function shadowResult(
   index: RetrievalIndex,
   hits: readonly RetrievalHit[],
   excludePaths: readonly string[] = [],
+  injectedTokens?: number,
+  pressure = true,
 ): RetrievalShadow {
   return {
     mode: "shadow",
+    pressure,
     gated: query.gated,
     terms: reportTerms(query, index),
     paths: query.paths,
@@ -1045,6 +1119,6 @@ export function shadowResult(
       score: hit.score,
       tokens: hit.chunk.tokens,
     })),
-    wouldInjectTokens: hits.reduce((sum, hit) => sum + hit.chunk.tokens, 0),
+    wouldInjectTokens: injectedTokens ?? hits.reduce((sum, hit) => sum + hit.chunk.tokens, 0),
   }
 }

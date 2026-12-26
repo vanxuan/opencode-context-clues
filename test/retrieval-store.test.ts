@@ -85,6 +85,19 @@ test("serializeRetrieval and parseRetrieval round-trip", () => {
   })
 })
 
+test("serializeRetrieval round-trips shadow-seen state separately from inject-seen state", () => {
+  const source = stateWithChunk("call-shadow", 3)
+  source.shadowSeenChunkIds.push("call-shadow:0")
+  source.shadowSeenHashes.push("a".repeat(64))
+  const parsed = parseRetrieval(serializeRetrieval(source))
+
+  assert.notEqual(parsed, undefined)
+  assert.deepEqual(parsed?.seenChunkIds, [])
+  assert.deepEqual(parsed?.seenHashes, [])
+  assert.deepEqual(parsed?.shadowSeenChunkIds, ["call-shadow:0"])
+  assert.deepEqual(parsed?.shadowSeenHashes, ["a".repeat(64)])
+})
+
 test("parseRetrieval rejects wrong versions and malformed entries", () => {
   assert.equal(parseRetrieval(undefined), undefined)
   assert.equal(parseRetrieval({ version: 2, chunks: [] }), undefined)

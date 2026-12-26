@@ -712,6 +712,7 @@ test("shadowResult reports selected chunks and totals", () => {
   const shadow = shadowResult(query, index, hits)
 
   assert.equal(shadow.mode, "shadow")
+  assert.equal(shadow.pressure, true)
   assert.equal(shadow.candidates, 1)
   assert.equal(shadow.selected[0]?.id, "one")
   assert.equal(shadow.wouldInjectTokens, 20)

@@ -41,7 +41,6 @@ import {
   captureChunks,
   createIndex,
   currentToolPaths,
-  search,
   shadowResult,
   type RetrievalShadow,
   type RetrievalState,
@@ -517,15 +516,50 @@ export default Plugin.define({
               const excludePaths = options.retrievalExcludeCurrentPaths
                 ? currentToolPaths(event.messages, toolCalls)
                 : []
-              const hits = search(
-                index,
+              // Shadow stays observation-only, but report what inject mode would
+              // actually send: the pressure gate, seen/present filtering, the
+              // evidence wrapper cost, the token cap, and remaining headroom.
+              // Raw chunk totals overstated the 0.4.0 host window (1.7-1.9k
+              // "wouldInjectTokens" against an 800-token cap on every selected
+              // request, plus 19 repeated sets that inject mode would suppress).
+              const pressure = injectionPressure
+              const planState: RetrievalState = {
+                ...retrieval,
+                seenChunkIds: [...retrieval.seenChunkIds, ...retrieval.shadowSeenChunkIds],
+                seenHashes: [...retrieval.seenHashes, ...retrieval.shadowSeenHashes],
+              }
+              const plan = planInjection({
+                state: planState,
+                chunks: retrieval.chunks,
                 query,
-                options.retrievalTopK,
-                options.retrievalMinScore,
-                undefined,
+                topK: options.retrievalTopK,
+                minScore: options.retrievalMinScore,
                 excludePaths,
+                messages: event.messages,
+                maxInjectTokens: options.retrievalMaxInjectTokens,
+                headroomTokens: Math.max(0, available - afterTokens),
+                charsPerToken: options.charsPerToken,
+                denseCharsPerToken: options.denseCharsPerToken,
+              })
+              if (pressure && plan.message && plan.selected.length > 0) {
+                const shadowState: RetrievalState = {
+                  ...retrieval,
+                  seenChunkIds: retrieval.shadowSeenChunkIds,
+                  seenHashes: retrieval.shadowSeenHashes,
+                }
+                if (recordSeenChunks(shadowState, plan.selected.map((hit) => hit.chunk))) {
+                  retrievalDirty = true
+                }
+              }
+              const wouldInjectTokens = pressure ? plan.report.injectedTokens : 0
+              retrievalReport = shadowResult(
+                query,
+                index,
+                plan.selected,
+                excludePaths,
+                wouldInjectTokens,
+                pressure,
               )
-              retrievalReport = shadowResult(query, index, hits, excludePaths)
             } catch (error) {
               logRetrievalFailure("shadow", event.sessionID, error)
             }

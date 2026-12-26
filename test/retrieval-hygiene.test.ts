@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { homedir } from "node:os"
 import { test } from "node:test"
 import { indexToolCalls } from "../src/protect.js"
 import { buildQuery, tokenize } from "../src/retrieval.js"
@@ -208,6 +209,50 @@ test("contractions do not leak fragments such as ll, ve, don, or re", () => {
   assert.equal(query.terms.has("ve"), false)
   assert.equal(query.terms.has("don"), false)
   assert.ok(query.terms.has("redirect"))
+})
+
+test("buildQuery drops host-log prose, bookkeeping, media-word, and backup paths", () => {
+  const query = buildQuery(
+    [userMessage(
+      "Review Gas/Food/Coffee/Restrooms and Status/Verified/Bugs/Blockers, media/base64/tool-call, "
+        + "legacy .opencode/wiki/index.md, log.md, index.md, and ACFC/Magento/BFF, plus "
+        + "/var/www/html/ecom-headless/src/order/payment.ts and "
+        + "/var/www/html/ecom-headless/.opencode/wiki/index.md",
+    )],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [
+    "ACFC/Magento/BFF",
+    "/var/www/html/ecom-headless/src/order/payment.ts",
+  ])
+  const docs = buildQuery([userMessage("update /repo/docs/index.md")], new Map())
+  assert.deepEqual(docs.paths, ["/repo/docs/index.md"])
+})
+
+test("buildQuery keeps parenthesized path segments and strips prose wrappers", () => {
+  const query = buildQuery(
+    [userMessage("inspect /worktrees/Team(Ops)/src/app.ts and (see /worktrees/Team(Ops)/src/other.ts)")],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [
+    "/worktrees/Team(Ops)/src/app.ts",
+    "/worktrees/Team(Ops)/src/other.ts",
+  ])
+})
+
+test("buildQuery drops the home root and backups but keeps paths under home", () => {
+  const home = homedir().replace(/\\/g, "/").replace(/\/+$/, "")
+  const query = buildQuery(
+    [userMessage(
+      `inspect ${home}, ${home}/notes/order.ts, and `
+        + `${home}/AppData/Local/Temp/ecom-headless-wiki-log.md.bak`,
+    )],
+    new Map(),
+  )
+
+  assert.deepEqual(query.paths, [`${home}/notes/order.ts`])
 })
 
 test("bounded term selection prefers recent terms on equal weight", () => {

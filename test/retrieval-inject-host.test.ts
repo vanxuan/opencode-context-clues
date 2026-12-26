@@ -559,8 +559,143 @@ test("shadow mode stays observation-only and never injects", async (t) => {
   const retrieval = retrievalOf(line)
   assert.ok(retrieval)
   assert.equal(retrieval.mode, "shadow")
-  assert.ok((retrieval.wouldInjectTokens as number) > 0)
-  assert.equal(Array.isArray(retrieval.selected), true)
+  assert.equal(retrieval.pressure, true)
+  const selected = retrieval.selected as { tokens: number }[]
+  assert.ok(selected.length > 0)
+  // Evidence wrapper and message envelope count toward the inject budget.
+  assert.ok((retrieval.wouldInjectTokens as number) > selected.reduce((sum, hit) => sum + hit.tokens, 0))
+  assert.ok((retrieval.wouldInjectTokens as number) <= 800)
+})
+
+test("shadow mode reports capped evidence tokens that inject mode would actually send", async (t) => {
+  const { host, storage, readLog, cleanup } = await setupHost(
+    injectOptions({
+      retrievalMode: "shadow",
+      retrievalMaxInjectTokens: 100,
+      logLevel: "debug",
+    }),
+  )
+  t.after(cleanup)
+
+  const event = pressureEvent("ses_shadow_cap")
+  await host.contextHook(event)
+
+  assert.equal(event.messages.length, 4)
+  assert.equal(textOfMessage(event.messages[3]).includes("retrieval-evidence"), false)
+  const lines = await waitForLog(readLog, (entries) =>
+    entries.some((line) => line.message === "tightened old tool results" && line.sessionID === "ses_shadow_cap"),
+  )
+  const line = lines.find(
+    (entry) => entry.message === "tightened old tool results" && entry.sessionID === "ses_shadow_cap",
+  )
+  const retrieval = retrievalOf(line)
+  assert.ok(retrieval)
+  assert.equal(retrieval.mode, "shadow")
+  assert.equal(retrieval.pressure, true)
+  assert.equal(retrieval.wouldInjectTokens, 0)
+  assert.deepEqual(retrieval.selected, [])
+  const saved = storage.values.get("retrieval.v1.ses_shadow_cap") as
+    | { seenChunkIds?: string[]; seenHashes?: string[]; chunks?: unknown[] }
+    | undefined
+  assert.ok(saved)
+  assert.ok(saved.chunks && saved.chunks.length > 0)
+  assert.deepEqual(saved.seenChunkIds ?? [], [])
+  assert.deepEqual(saved.seenHashes ?? [], [])
+})
+
+test("shadow repeats report no tokens once the simulated injection was seen", async (t) => {
+  const { host, storage, readLog, cleanup } = await setupHost(
+    injectOptions({ retrievalMode: "shadow", logLevel: "debug" }),
+  )
+  t.after(cleanup)
+
+  const first = pressureEvent("ses_shadow_repeat")
+  await host.contextHook(first)
+  await tick()
+  const saved = storage.values.get("retrieval.v1.ses_shadow_repeat") as
+    | {
+      seenChunkIds?: string[]
+      seenHashes?: string[]
+      shadowSeenChunkIds?: string[]
+      shadowSeenHashes?: string[]
+    }
+    | undefined
+  assert.ok(saved)
+  assert.deepEqual(saved.seenChunkIds ?? [], [])
+  assert.deepEqual(saved.seenHashes ?? [], [])
+  assert.ok((saved.shadowSeenChunkIds?.length ?? 0) > 0)
+  assert.ok((saved.shadowSeenHashes?.length ?? 0) > 0)
+
+  const second = pressureEvent("ses_shadow_repeat")
+  await host.contextHook(second)
+  assert.equal(second.messages.length, 4)
+  const lines = await waitForLog(readLog, (entries) =>
+    entries.filter((line) =>
+      line.sessionID === "ses_shadow_repeat" && line.retrieval !== undefined
+    ).length >= 2,
+  )
+  const shadowLines = lines.filter(
+    (entry) => entry.sessionID === "ses_shadow_repeat" && entry.retrieval !== undefined,
+  )
+  const firstReport = retrievalOf(shadowLines[0])
+  const secondReport = retrievalOf(shadowLines[1])
+  assert.ok(firstReport)
+  assert.ok(secondReport)
+  assert.ok((firstReport.wouldInjectTokens as number) > 0)
+  assert.equal(secondReport.pressure, true)
+  assert.equal(secondReport.wouldInjectTokens, 0)
+  assert.deepEqual(secondReport.selected, [])
+})
+
+test("shadow on a fitting request reports zero would-inject tokens", async (t) => {
+  const storage = memoryStorage({
+    "retrieval.v1.ses_shadow_fit": {
+      version: 1,
+      nextSequence: 1,
+      messageCount: 1,
+      chunks: [{
+        id: "old:0",
+        callId: "old",
+        tool: "shell",
+        paths: [],
+        text: "checkout discount important pruned evidence",
+        tokens: 10,
+        seq: 0,
+      }],
+    },
+  })
+  const { host, readLog, cleanup } = await setupHost(
+    injectOptions({
+      retrievalMode: "shadow",
+      softCeiling: 100_000,
+      logLevel: "debug",
+    }),
+    storage,
+  )
+  t.after(cleanup)
+
+  const event: SessionContextEvent = {
+    sessionID: "ses_shadow_fit",
+    agent: "build",
+    model: { providerID: "prov", id: "model-a" },
+    system: [],
+    messages: [userMessage("fix checkout discount")],
+    tools: {},
+    options: {},
+  }
+  await host.contextHook(event)
+
+  const lines = await waitForLog(readLog, (entries) =>
+    entries.some((line) => line.message === "context budget checked" && line.sessionID === "ses_shadow_fit"),
+  )
+  const line = lines.find(
+    (entry) => entry.message === "context budget checked" && entry.sessionID === "ses_shadow_fit",
+  )
+  const retrieval = retrievalOf(line)
+  assert.ok(retrieval)
+  assert.equal(retrieval.mode, "shadow")
+  assert.equal(retrieval.pressure, false)
+  assert.equal(retrieval.wouldInjectTokens, 0)
 })
 
 test("shadow mode at non-debug level remains inactive and stores nothing", async (t) => {
