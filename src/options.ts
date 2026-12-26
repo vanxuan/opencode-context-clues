@@ -20,7 +20,7 @@ const DEFAULT_DEDUPE_TOOLS = Object.freeze(["read", "grep", "glob", "list"])
 export const DEFAULT_OPTIONS: Options = Object.freeze({
   enabled: true,
   mode: "enforce",
-  softCeilingMode: "advisory",
+  softCeilingMode: "enforce",
   softCeiling: 250_000,
   softCeilings: Object.freeze({}),
   outputReserve: 16_384,
@@ -171,7 +171,7 @@ export function resolveCeiling(
   const hardCeiling = input - options.outputReserve - options.safetyTokens
   const selectedSoftCeiling = softCeilingFor(options, providerID, modelID)
   const softCeiling = Math.max(0, selectedSoftCeiling - options.softSafetyTokens)
-  const softCeilingMode = options.softCeilingMode ?? "advisory"
+  const softCeilingMode = options.softCeilingMode ?? "enforce"
   return {
     hardCeiling,
     selectedSoftCeiling,

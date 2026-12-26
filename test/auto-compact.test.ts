@@ -86,6 +86,7 @@ function toolEvent(sessionID: string, text: string): SessionContextEvent {
 test("advisory soft ceiling leaves context intact between soft and hard limits", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",
+    softCeilingMode: "advisory",
     logLevel: "silent",
     softCeiling: 1_000,
     outputReserve: 0,
@@ -114,6 +115,7 @@ test("advisory soft ceiling leaves context intact between soft and hard limits",
 test("advisory soft ceiling still enforces the hard model limit", async (t) => {
   const { host, cleanup } = await setupHost({
     mode: "enforce",
+    softCeilingMode: "advisory",
     logLevel: "silent",
     softCeiling: 1_000,
     outputReserve: 0,
@@ -130,6 +132,39 @@ test("advisory soft ceiling still enforces the hard model limit", async (t) => {
   const result = (event.messages[1]!.content as { result: { value: string } }[])[0]!
   assert.notEqual(result.result.value, huge)
   assert.match(result.result.value, /context-clues/)
+})
+
+test("caps the compaction wait at three calls when trimming cannot fit the enforced ceiling", async (t) => {
+  const { host, cleanup } = await setupHost({
+    mode: "enforce",
+    softCeilingMode: "enforce",
+    logLevel: "silent",
+    softCeiling: 1_000,
+    softBurstRatio: 0,
+    outputReserve: 0,
+    safetyTokens: 0,
+    keepRecentMessages: 1,
+    autoCompactAfterCalls: 20,
+    autoCompactCooldownSeconds: 300,
+    truncateToolResults: false,
+  })
+  t.after(cleanup)
+
+  // Every call is structurally over the ceiling after trimming; the 20-call
+  // threshold is capped at three instead of waiting for loop detection.
+  await host.contextHook(eventFor("ses_post_trim", "x".repeat(20_000)))
+  await host.contextHook(eventFor("ses_post_trim", "x".repeat(20_000)))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, [])
+
+  await host.contextHook(eventFor("ses_post_trim", "x".repeat(20_000)))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, ["ses_post_trim"])
+
+  // Cooldown still prevents a duplicate request on the next oversized call.
+  await host.contextHook(eventFor("ses_post_trim", "x".repeat(20_000)))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(host.compactCalls, ["ses_post_trim"])
 })
 
 test("requests host compaction after sustained over-budget calls and respects cooldown", async (t) => {

@@ -228,8 +228,9 @@ test("parseOptions accepts every mode and bounds numeric fields", () => {
   for (const mode of ["advisory", "enforce"] as const) {
     assert.equal(parseOptions({ softCeilingMode: mode }).softCeilingMode, mode)
   }
-  assert.equal(parseOptions({ softCeilingMode: "nope" }).softCeilingMode, "advisory")
-  assert.equal(DEFAULT_OPTIONS.softCeilingMode, "advisory")
+  assert.equal(parseOptions({ softCeilingMode: "nope" }).softCeilingMode, "enforce")
+  assert.equal(DEFAULT_OPTIONS.softCeilingMode, "enforce")
+  assert.equal(parseOptions({ softCeilingMode: "advisory" }).softCeilingMode, "advisory")
   assert.equal(parseOptions({ softCeiling: 2_000_000 }).softCeiling, 2_000_000)
   assert.equal(parseOptions({ softCeiling: 2_000_001 }).softCeiling, DEFAULT_OPTIONS.softCeiling)
   assert.equal(parseOptions({ placeholderTokens: 16 }).placeholderTokens, 16)
@@ -282,7 +283,7 @@ test("parseOptions keeps automatic compaction settings", () => {
   assert.equal(parsed.autoCompactCooldownSeconds, 0)
 })
 
-test("resolveCeiling treats the soft ceiling as advisory by default", () => {
+test("resolveCeiling enforces the soft ceiling by default and supports advisory", () => {
   const options = {
     softCeiling: 200_000,
     softCeilings: {},
@@ -294,15 +295,19 @@ test("resolveCeiling treats the soft ceiling as advisory by default", () => {
     hardCeiling: 975_424,
     selectedSoftCeiling: 200_000,
     softCeiling: 191_808,
-    ceiling: 975_424,
+    ceiling: 191_808,
   })
-  // With an explicit enforce mode the soft bound wins as before.
+  // Explicit advisory mode reports the soft target but enforces only the hard limit.
   assert.equal(
-    resolveCeiling(1_000_000, "opencode-go", "deepseek", { ...options, softCeilingMode: "enforce" }).ceiling,
-    191_808,
+    resolveCeiling(1_000_000, "opencode-go", "deepseek", { ...options, softCeilingMode: "advisory" }).ceiling,
+    975_424,
   )
-  // Advisory mode still caps at the hard limit for smaller models.
+  // Both modes cap at the hard limit for smaller models.
   assert.equal(resolveCeiling(120_000, "opencode-go", "deepseek", options).ceiling, 95_424)
+  assert.equal(
+    resolveCeiling(120_000, "opencode-go", "deepseek", { ...options, softCeilingMode: "advisory" }).ceiling,
+    95_424,
+  )
 })
 
 test("resolveCeiling subtracts softSafetyTokens only from the soft bound", () => {

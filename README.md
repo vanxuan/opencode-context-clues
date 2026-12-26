@@ -2,7 +2,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![node](https://img.shields.io/badge/node-%3E%3D20-informational)](package.json)
-[![tests](https://img.shields.io/badge/tests-207%20passing-brightgreen)](test)
+[![tests](https://img.shields.io/badge/tests-232%20passing-brightgreen)](test)
 
 A per-call context governor for [OpenCode 2](https://opencode.ai). It measures
 the outgoing model request and tightens old tool results, reasoning, and
@@ -46,12 +46,11 @@ For every model dispatch it:
 
 1. Resolves the model's usable input window.
 2. Reserves space for the response and a safety margin.
-3. Reports `softCeiling` (or the model-specific `softCeilings` override) as a
-   target. By default (`softCeilingMode: "advisory"`) the request is only
-   capped at the hard model limit, keeping context intact for agent
-   effectiveness; set `softCeilingMode: "enforce"` to turn the soft ceiling
-   into a hysteresis watermark with a bounded burst and automatic-compaction
-   pressure.
+3. Applies `softCeiling` (or the model-specific `softCeilings` override) as a
+   target. By default (`softCeilingMode: "enforce"`) the soft ceiling is a
+   hysteresis watermark with a bounded burst and automatic-compaction pressure;
+   set `softCeilingMode: "advisory"` to report the soft target while enforcing
+   only the hard model limit, keeping old context intact.
 4. Estimates the fixed system and tool-definition cost.
 5. When over the effective ceiling, collapses older copies of identical tool
    calls and near-duplicate outputs, then ranks old tool results by utility
@@ -85,15 +84,15 @@ target and size `safetyTokens` for the worst case. An optional
 JSON, source-map, minified-code, and punctuation-heavy tool output while leaving
 prose at `charsPerToken`. `softSafetyTokens` adds a safety margin to the soft
 ceiling itself; `outputReserve` and `safetyTokens` apply only to the hard
-ceiling. In the default `advisory` mode the soft ceiling is diagnostic only:
-every request line carries `softExcessTokens` and `overSoftCeiling` so soft
-drift stays visible, while trimming and auto-compaction only react to
-`ceiling`/`overBudget`, which use the hard limit. Set `softCeilingMode:
-"enforce"` to enforce the soft watermark. Under enforce, a request that
-entered above the high-water mark counts as budget pressure even after
-trimming brings it under the cap, so a long tool-only session still reaches
-automatic host compaction instead of living forever inside the trimmed
-window. Advisory mode never compacts for soft-ceiling pressure alone. The
+ceiling. In the default `enforce` mode the soft ceiling is a hysteresis
+watermark, and a request that entered above the high-water mark counts as
+budget pressure even after trimming brings it under the cap, so a long
+tool-only session still reaches automatic host compaction instead of living
+forever inside the trimmed window. `softCeilingMode: "advisory"` keeps the
+soft ceiling diagnostic only: every request line carries `softExcessTokens`
+and `overSoftCeiling` so soft drift stays visible, while trimming and
+auto-compaction only react to `ceiling`/`overBudget`, which use the hard
+limit; advisory mode never compacts for soft-ceiling pressure alone. The
 debug line carries
 `fixed`, `messages`, `systemParts`, and `toolCount` to show which side drifted;
 lower `charsPerToken` for code-heavy projects, raise it when a session is
@@ -101,8 +100,8 @@ trimmed well below the provider's reported prompt.
 
 ### Enforce-mode algorithms
 
-`softCeilingMode: "enforce"` combines three layers, all optional through
-settings and all inactive or advisory by default where noted:
+`softCeilingMode: "enforce"` (the default) combines three layers, all
+configurable through settings:
 
 - **Hysteresis watermark + token bucket.** The message part of the soft
   budget (`soft - fixed`) gets a high-water mark of `soft + burst`, where
@@ -125,14 +124,17 @@ settings and all inactive or advisory by default where noted:
   on one request add trim urgency. That urgency shortens the effective
   pressure-call compaction threshold (up to half, using the loop threshold
   when the run looks like a tool-only loop); a growth forecast within
-  `autoCompactForecastCalls` calls also shortens it. Outcome feedback is
-  AIMD-style: a successful compaction (messages or tokens dropped after a
-  request) raises `thresholdScale` by 0.1, a failed, unavailable, or
-  timed-out attempt lowers it by 20%, and the scale decays toward 1 when
-  pressure clears. Auto-compaction logs carry an `adaptive` block
-  (`baseThreshold`, `effectiveThreshold`, `growthEma`, `loopScore`,
-  `urgency`, `thresholdScale`, `requestsToCeiling`) and trigger
-  `growth-forecast` in addition to `tool-only-loop` and `over-calls`.
+  `autoCompactForecastCalls` calls also shortens it. When a request is still
+  over the enforced ceiling after every trimming pass it is structurally over
+  budget, so the wait is capped at three consecutive pressure calls and the
+  trigger is `post-trim-over-budget`. Outcome feedback is AIMD-style: a
+  successful compaction (messages or tokens dropped after a request) raises
+  `thresholdScale` by 0.1, a failed, unavailable, or timed-out attempt lowers
+  it by 20%, and the scale decays toward 1 when pressure clears.
+  Auto-compaction logs carry an `adaptive` block (`baseThreshold`,
+  `effectiveThreshold`, `growthEma`, `loopScore`, `urgency`, `thresholdScale`,
+  `requestsToCeiling`) and trigger `growth-forecast`, `post-trim-over-budget`,
+  `tool-only-loop`, or `over-calls`.
 - **Utility-based eviction.** When `utilityEviction` is enabled, old tool
   results are scored by recency, path frequency, active-path pinning
   (protected-tail calls plus recent mutating calls), overlap with the last
@@ -183,7 +185,7 @@ to 03:36 (actual prompt 209,175).
 | --- | --- | --- |
 | `enabled` | `true` | Register the context hook. |
 | `mode` | `"enforce"` | `enforce` mutates the outgoing request; `observe` only measures and logs. |
-| `softCeilingMode` | `"advisory"` | `advisory` keeps the soft ceiling as a reported target and enforces only the hard model limit so old context stays intact; `enforce` uses the soft ceiling as a hysteresis watermark (bounded burst above, low-water batch target below) and treats pre-trim pressure above the high-water mark as automatic-compaction pressure, so long tool-only runs cannot hide under the cap. |
+| `softCeilingMode` | `"enforce"` | `enforce` uses the soft ceiling as a hysteresis watermark (bounded burst above, low-water batch target below) and treats pre-trim pressure above the high-water mark as automatic-compaction pressure, so long tool-only runs cannot hide under the cap; `advisory` keeps the soft ceiling as a reported target and enforces only the hard model limit so old context stays intact. |
 | `softCeiling` | `250000` | Soft token ceiling target for the whole request. |
 | `softCeilings` | `{}` | Per-model overrides keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `softCeiling`. |
 | `outputReserve` | `16384` | Tokens reserved for the response. |
@@ -202,7 +204,7 @@ to 03:36 (actual prompt 209,175).
 | `maxToolInputTokens` | `0` | Cap each string value inside an old tool-call input at this estimate when the request is still over budget after reasoning and `stubOldToolInputs`. Only calls whose result is already a committed stub and that sit outside the protected tail are eligible. Long commands, edit payloads, and file contents keep their head and tail; keys and short values are preserved. The capped input is committed in the session ledger (`kind: "input"`) and re-applied on later requests so the prefix stays stable and the cap is not re-announced. `0` disables the pass. |
 | `smallResultLastResort` | `false` | When a request is still over budget after the normal sweep, old tool results at or below `minToolResultTokens` are replaced header-only and committed, so their call inputs become eligible in the same pass. Off by default so `minToolResultTokens` keeps protecting small outputs. |
 | `stubOldToolInputs` | `false` | Last-resort pass: when still over budget, replace old ledger-backed tool-call input values with `[omitted]` in one pass (top-level keys kept); protected calls, the protected tail, calls without committed results, and read-only tools (`read`, `shell`, `grep`, `glob`, `list`, `search`, `webfetch`) are untouched. |
-| `autoCompactAfterCalls` | `20` | When a budget-pressure episode reaches this many consecutive calls (shortened by the adaptive controller's urgency and outcome scale), request host compaction via `ctx.session.compact()` and log an `auto-compact` record; in enforce mode pressure includes a request that entered above the effective ceiling even if trimming fit it. `0` disables the request. |
+| `autoCompactAfterCalls` | `20` | When a budget-pressure episode reaches this many consecutive calls (shortened by the adaptive controller's urgency and outcome scale), request host compaction via `ctx.session.compact()` and log an `auto-compact` record; in enforce mode pressure includes a request that entered above the effective ceiling even if trimming fit it, and a request still over the ceiling after trimming caps the wait at three calls (`trigger: "post-trim-over-budget"`). `0` disables the request. |
 | `autoCompactLoopAfterCalls` | `5` | Lower pressure call threshold used when trailing assistant turns are all tool calls; `0` disables the early loop trigger. |
 | `autoCompactLoopToolTurns` | `5` | Consecutive trailing tool-call-only assistant turns that count as a tool-only loop. |
 | `autoCompactForecastCalls` | `5` | Forecast horizon in calls for the adaptive compaction controller. When the EWMA growth projection reaches the enforced ceiling within this many calls, the effective pressure threshold is shortened. `0` disables the forecast term. |
@@ -275,10 +277,10 @@ recent tool results, tool-call inputs, assistant and user text, reasoning,
 committed placeholders, and structural overhead. The categories sum to the
 post-prune message estimate (`afterTokens`); adding `fixed` gives the whole
 request. `ceilingKind` distinguishes a soft-ceiling miss from a hard-ceiling
-miss; in `softCeilingMode: "enforce"` the former logs at `info`, the latter at
-`warn`. In the default `advisory` mode `ceiling` is the hard limit and
-`softCeilingMode`, `overSoftCeiling`, and `softExcessTokens` report the soft
-target separately.
+miss; in the default `softCeilingMode: "enforce"` the former logs at `info`,
+the latter at `warn`. In `softCeilingMode: "advisory"` `ceiling` is the hard
+limit and `softCeilingMode`, `overSoftCeiling`, and `softExcessTokens` report
+the soft target separately.
 
 The regular truncation sweep fills a headroom instead of stopping at the
 exact deficit. Truncation rewrites the *oldest* eligible result, so each new
@@ -594,10 +596,10 @@ MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 - The budget is intentionally enforced on the outgoing request only. Persisted
   history is unchanged, so the next call can make a different decision.
 - By default the soft ceiling (much lower than a 1M-token model window) is
-  advisory: it is measured on every line but only the hard model limit trims
-  context. Switch `softCeilingMode` to `enforce` and raise or lower
-  `softCeiling` when latency or cost matters more than long-context
-  effectiveness.
+  enforced as a watermark, keeping long sessions near the target while a
+  bounded burst and batched trimming protect the cached prefix. Set
+  `softCeilingMode: "advisory"` if long-context effectiveness matters more than
+  latency or cost, and raise or lower `softCeiling` to tune the target.
 - Tool output is the largest source of avoidable context. Prefer narrow
   commands, `read` with offset/limit, and `grep` with limits.
 - `keepRecentMessages` alone is a count, not a size bound. When the last few

@@ -309,10 +309,10 @@ export default Plugin.define({
 
         const softAvailable = effectiveSoftCeiling - fixed
         const hardAvailable = hardCeiling - fixed
-        // In the default advisory mode the soft ceiling is only reported; the
-        // request is trimmed against the hard model limit so context stays
-        // intact for agent effectiveness. In enforce mode the soft ceiling is
-        // a hysteresis watermark with a bounded burst below the hard limit.
+        // By default the soft ceiling is a hysteresis watermark with a bounded
+        // burst below the hard limit. Opting into advisory mode reports the
+        // soft ceiling but trims only at the hard model limit, keeping old
+        // context intact for agent effectiveness.
         const softEnforced = options.softCeilingMode === "enforce"
         const watermark = softEnforced
           ? resolveSoftWatermark(softAvailable, hardAvailable, options)
@@ -743,7 +743,18 @@ export default Plugin.define({
         }
 
         const autoCompactState = pressureEpisode
-        const compactThreshold = decision.effectiveThreshold
+        // A request still over the enforced ceiling after every trimming pass
+        // is structurally over budget: waiting out the configured pressure-call
+        // threshold just repeats oversized calls. The 2026-12-25 Magento window
+        // spent 6 calls at 413k-440k tokens (ceiling 272,765) before the
+        // tool-only-loop trigger fired. Cap the wait at three consecutive
+        // structurally over-budget calls, while keeping the threshold as the
+        // feature switch (`autoCompactAfterCalls: 0` disables) and the cooldown.
+        const postTrimOverBudget = softEnforced && overBudget && excessTokens > 0
+        const POST_TRIM_COMPACT_THRESHOLD = 3
+        const compactThreshold = postTrimOverBudget
+          ? Math.min(decision.effectiveThreshold, POST_TRIM_COMPACT_THRESHOLD)
+          : decision.effectiveThreshold
         if (
           options.mode === "enforce" &&
           underPressure &&
@@ -765,11 +776,13 @@ export default Plugin.define({
             autoCompactAt.set(event.sessionID, now)
             autoCompactAttempts.set(event.sessionID, attempts + 1)
             const overSeconds = Math.max(0, Math.round((now - autoCompactState.since) / 1000))
-            const trigger = loopSuspected
-              ? "tool-only-loop"
-              : decision.forecastUrgency >= 0.5
-                ? "growth-forecast"
-                : "over-calls"
+            const trigger = postTrimOverBudget
+              ? "post-trim-over-budget"
+              : loopSuspected
+                ? "tool-only-loop"
+                : decision.forecastUrgency >= 0.5
+                  ? "growth-forecast"
+                  : "over-calls"
             const nextCooldownMs = autoCompactCooldownMs(
               options.autoCompactCooldownSeconds,
               attempts + 1,
@@ -796,6 +809,7 @@ export default Plugin.define({
                 overSeconds,
                 trigger,
                 toolOnlyTurns,
+                postTrimOverBudget,
                 attempts: attempts + 1,
                 cooldownSeconds,
                 ...adaptiveDetails,
@@ -825,6 +839,8 @@ export default Plugin.define({
                 overSeconds,
                 trigger,
                 toolOnlyTurns,
+                postTrimOverBudget,
+                compactThreshold,
                 attempts: attempts + 1,
                 cooldownSeconds,
                 ...adaptiveDetails,

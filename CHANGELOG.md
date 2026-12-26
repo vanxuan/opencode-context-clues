@@ -4,6 +4,29 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.3.1 - 2026-12-26
+
+- **Default `softCeilingMode` is now `"enforce"`.** The 2026-12-25/26 Magento
+  field window (511 requests in one enforce-mode session) confirmed the 0.3.0
+  design: weighted estimate/actual prompt ratio 0.985 (median 0.992), 96.9%
+  cache hit, zero estimator inconsistencies, 10 batched truncation requests
+  (204 old results truncated, 16 near-duplicates collapsed), and 6 of 6
+  automatic compactions succeeded (messages reset from 194-694 to 1 within
+  33-71 seconds). `advisory` remains available explicitly. Docs and defaults
+  updated in `src/options.ts`, `src/types.ts`, and README.
+- **Cap the compaction wait for structurally over-budget requests.** The same
+  window spent 6 consecutive calls at 413k-440k estimated tokens against a
+  272,765 ceiling while `trimReasoning`/tool-input caps/defaults left 195k of
+  reasoning and 106k of tool-call inputs in place, and the tool-only-loop
+  trigger fired only after 5 trailing tool-only turns (84 seconds). In enforce
+  mode a request still over the ceiling after every trimming pass now uses a
+  pressure threshold capped at 3 calls and logs `trigger:
+  "post-trim-over-budget"` (plus `postTrimOverBudget`/`compactThreshold`),
+  while `autoCompactAfterCalls: 0` still disables automatic compaction and the
+  existing cooldown/backoff is unchanged. New auto-compact test covers the
+  3-call cap, cooldown, and disabled path.
+- Validation: 232 tests pass on Node 24.23.0, typecheck clean.
+
 ## 0.3.0 - 2026-12-25
 
 - **Coordinated enforce-mode redesign: hysteresis watermark, adaptive
