@@ -42,6 +42,7 @@ test("parseOptions keeps valid values", () => {
     retrievalMode: "shadow",
     retrievalMaxChunks: 250,
     retrievalMaxBytes: 500_000,
+    retrievalMaxInjectTokens: 900,
     retrievalTopK: 3,
     retrievalMinScore: 2,
     retrievalExcludeCurrentPaths: false,
@@ -94,6 +95,7 @@ test("parseOptions keeps valid values", () => {
     retrievalMode: "shadow",
     retrievalMaxChunks: 250,
     retrievalMaxBytes: 500_000,
+    retrievalMaxInjectTokens: 900,
     retrievalTopK: 3,
     retrievalMinScore: 2,
     retrievalExcludeCurrentPaths: false,
@@ -133,9 +135,10 @@ test("parseOptions falls back field by field on invalid values", () => {
     dedupeTools: "read",
     protectedTools: {},
     protectedFilePatterns: 5,
-    retrievalMode: "inject",
+    retrievalMode: "sometimes",
     retrievalMaxChunks: -1,
     retrievalMaxBytes: "many",
+    retrievalMaxInjectTokens: -1,
     retrievalTopK: 0,
     retrievalMinScore: -1,
     retrievalExcludeCurrentPaths: "yes",
@@ -173,6 +176,7 @@ test("parseOptions falls back field by field on invalid values", () => {
   assert.equal(parsed.retrievalMode, DEFAULT_OPTIONS.retrievalMode)
   assert.equal(parsed.retrievalMaxChunks, DEFAULT_OPTIONS.retrievalMaxChunks)
   assert.equal(parsed.retrievalMaxBytes, DEFAULT_OPTIONS.retrievalMaxBytes)
+  assert.equal(parsed.retrievalMaxInjectTokens, DEFAULT_OPTIONS.retrievalMaxInjectTokens)
   assert.equal(parsed.retrievalTopK, DEFAULT_OPTIONS.retrievalTopK)
   assert.equal(parsed.retrievalMinScore, DEFAULT_OPTIONS.retrievalMinScore)
   assert.equal(parsed.retrievalExcludeCurrentPaths, DEFAULT_OPTIONS.retrievalExcludeCurrentPaths)
@@ -201,6 +205,21 @@ test("parseOptions defaults retrieval to shadow", () => {
   assert.equal(DEFAULT_OPTIONS.retrievalMode, "shadow")
   assert.equal(parseOptions({}).retrievalMode, "shadow")
   assert.equal(parseOptions({ retrievalMode: "off" }).retrievalMode, "off")
+  assert.equal(parseOptions({ retrievalMode: "inject" }).retrievalMode, "inject")
+  assert.equal(parseOptions({ retrievalMode: "always" }).retrievalMode, "shadow")
+  assert.equal(DEFAULT_OPTIONS.retrievalMaxInjectTokens, 800)
+  assert.equal(parseOptions({}).retrievalMaxInjectTokens, 800)
+  assert.equal(parseOptions({ retrievalMaxInjectTokens: 700 }).retrievalMaxInjectTokens, 700)
+  assert.equal(parseOptions({ retrievalMaxInjectTokens: 0 }).retrievalMaxInjectTokens, 0)
+  assert.equal(parseOptions({ retrievalMaxInjectTokens: 10_000 }).retrievalMaxInjectTokens, 10_000)
+  assert.equal(
+    parseOptions({ retrievalMaxInjectTokens: 10_001 }).retrievalMaxInjectTokens,
+    DEFAULT_OPTIONS.retrievalMaxInjectTokens,
+  )
+  assert.equal(
+    parseOptions({ retrievalMaxInjectTokens: 1.5 }).retrievalMaxInjectTokens,
+    DEFAULT_OPTIONS.retrievalMaxInjectTokens,
+  )
 })
 
 test("parseOptions defaults softCeiling to 250000", () => {
@@ -219,7 +238,7 @@ test("parseOptions accepts every mode and bounds numeric fields", () => {
   for (const mode of ["enforce", "observe"] as const) {
     assert.equal(parseOptions({ mode }).mode, mode)
   }
-  for (const mode of ["off", "shadow"] as const) {
+  for (const mode of ["off", "shadow", "inject"] as const) {
     assert.equal(parseOptions({ retrievalMode: mode }).retrievalMode, mode)
   }
   for (const mode of ["off", "last-resort"] as const) {

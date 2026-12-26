@@ -4,6 +4,47 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.4.0 - 2026-12-26
+
+- **Opt-in phase-2 retrieval injection (`retrievalMode: "inject"`).** Shadow
+  remains the default and keeps its phase-1 behavior (enforce + `logLevel:
+  "debug"` capture, observation only). `inject` is explicit opt-in and captures
+  truncated tool output in enforce mode regardless of log level.
+  - **Pressure gate:** injection runs only when the request entered above the
+    effective ceiling/high-water mark, was still over budget after trimming, or
+    had trimming run on this request. Fitting requests are never mutated, so
+    the cached prefix stays stable; structurally over-budget requests have zero
+    headroom and skip injection.
+  - **Repeat/content guard:** per-session retrieval state now tracks injected
+    chunk ids and SHA-256 content hashes (500 ids / 1,000 hashes, persisted in
+    `retrieval.v1.<sessionID>` and reset with the store on compaction/rewind).
+    Chunks already injected, identical content under another call id, and
+    chunks whose text already appears in current message text/tool results are
+    skipped. Media payloads and tool-call inputs are not scanned for presence.
+  - **Bounded evidence message:** appends one tail `role: "user"` text message
+    wrapped in `<retrieval-evidence source="context-clues">` with up to
+    `retrievalTopK` hits (tool/path/chunk id + escaped chunk text). Cost is
+    measured on the whole message (wrapper + envelope) and capped by both the
+    new `retrievalMaxInjectTokens` option (default `800`; `0` disables
+    injection) and remaining headroom (`available - afterTokens`); oversized
+    top hits are skipped for smaller lower hits that fit. Injected cost is
+    added to `afterTokens`/`totalTokens`, and the block is recognized as an
+    injected wrapper by `buildQuery` if it is ever seen in messages.
+  - **Fail-open and diagnostics:** hydration, capture, shadow, injection, and
+    save stages each catch and warn (`retrieval stage failed` with `stage`);
+    the request still trims and logs normally. Inject mode adds a `retrieval`
+    report to request lines (`mode: "inject"`, `pressure`, counters,
+    `skippedSeen`/`skippedPresent`/`skippedCap`, `selected`, `injectedTokens`,
+    and a skip `reason`) without chunk text, and logs an info line when
+    evidence is injected without another rewrite. New `src/retrieval-inject.ts`
+    exports the deterministic helpers.
+  - Validation: 261 tests pass on Node 24.23.0, typecheck clean. New tests
+    cover option defaults/bounds, seen-state persistence and reset, evidence
+    rendering/escaping, token/headroom boundaries, pressure gate, repeat and
+    content-hash guards, presence skipping, malformed/circular payloads,
+    observe/shadow compatibility, and storage-failure fail-open through a fake
+    host.
+
 ## 0.3.1 - 2026-12-26
 
 - **Default `softCeilingMode` is now `"enforce"`.** The 2026-12-25/26 Magento

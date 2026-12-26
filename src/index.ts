@@ -46,6 +46,12 @@ import {
   type RetrievalShadow,
   type RetrievalState,
 } from "./retrieval.js"
+import {
+  planInjection,
+  recordSeenChunks,
+  skippedInjectionReport,
+  type RetrievalInjection,
+} from "./retrieval-inject.js"
 import { createRetrievalStore, hydrateRetrieval } from "./retrieval-store.js"
 import { resolveProjectOptions } from "./settings.js"
 import type {
@@ -120,6 +126,22 @@ export {
   serializeRetrieval,
   type RetrievalStore,
 } from "./retrieval-store.js"
+export {
+  chunkContentHash,
+  contentHash,
+  planInjection,
+  recordSeenChunks,
+  renderEvidenceBlock,
+  requestText,
+  retrievalEvidenceMessage,
+  RETRIEVAL_EVIDENCE_TAG,
+  skippedInjectionReport,
+  type RetrievalInjection,
+  type RetrievalInjectionInput,
+  type RetrievalInjectionPlan,
+  type RetrievalInjectionReason,
+  type RetrievalSelectedChunk,
+} from "./retrieval-inject.js"
 export { DEFAULT_OPTIONS, parseOptions, resolveCeiling, softCeilingFor } from "./options.js"
 export { trackOverBudget, type OverEpisode, type OverEpisodeUpdate } from "./episodes.js"
 export {
@@ -260,8 +282,17 @@ export default Plugin.define({
     const retrievalStates = new Map<string, RetrievalState>()
     const retrievalHydrated = new Set<string>()
     const retrievalStore = createRetrievalStore(ctx.storage, logger)
-    // Capture only exists to feed the debug shadow line in phase 1.
-    const retrievalActive = options.retrievalMode === "shadow" && options.logLevel === "debug"
+    // Shadow stays debug-gated like phase 1; inject is explicit opt-in and must
+    // work regardless of the log level. Both need enforce mode for capture.
+    const retrievalActive = options.retrievalMode === "inject"
+      || (options.retrievalMode === "shadow" && options.logLevel === "debug")
+    const logRetrievalFailure = (stage: string, sessionID: string, error: unknown): void => {
+      logger.warn("retrieval stage failed", {
+        sessionID,
+        stage,
+        error: String(error),
+      })
+    }
 
     const contextHook = async (event: SessionContextEvent): Promise<void> => {
       try {
@@ -365,8 +396,13 @@ export default Plugin.define({
         let residual: BudgetBreakdown | undefined
         let diagnostics: BudgetDiagnostics | undefined
         let rot: RotDiagnostic | undefined
-        let retrievalShadow: RetrievalShadow | undefined
+        let retrievalReport: RetrievalShadow | RetrievalInjection | undefined
         let overBudget = beforeTokens > available
+        const overBeforeCeiling = beforeTokens > available
+        let rewritesThisRequest = 0
+        const requestMessageCount = event.messages.length
+        const toolOnlyTurns = trailingToolOnlyTurns(event.messages)
+        const repetitionRatio = recentToolRepetition(event.messages, toolCalls)
 
         if (options.mode === "enforce") {
           const ledger = await hydrateLedger(
@@ -376,8 +412,10 @@ export default Plugin.define({
             event.sessionID,
             event.messages,
           )
-          const retrieval = retrievalActive
-            ? await hydrateRetrieval(
+          let retrieval: RetrievalState | undefined
+          if (retrievalActive) {
+            try {
+              retrieval = await hydrateRetrieval(
                 retrievalStore,
                 retrievalStates,
                 retrievalHydrated,
@@ -386,7 +424,10 @@ export default Plugin.define({
                 options.retrievalMaxChunks,
                 options.retrievalMaxBytes,
               )
-            : undefined
+            } catch (error) {
+              logRetrievalFailure("hydrate", event.sessionID, error)
+            }
+          }
           let retrievalDirty = false
           const result = fitContext({
             messages: event.messages,
@@ -418,22 +459,26 @@ export default Plugin.define({
             onRewrite: retrieval
               ? (part, originalText, kind) => {
                   if (kind !== "truncated") return
-                  const call = toolCalls.get(part.id)
-                  const captured = captureChunks(
-                    retrieval,
-                    {
-                      callId: part.id,
-                      tool: part.name,
-                      paths: getFilePaths(part.name, call?.input),
-                      text: originalText,
-                    },
-                    {
-                      maxChunks: options.retrievalMaxChunks,
-                      maxBytes: options.retrievalMaxBytes,
-                      charsPerToken: options.charsPerToken,
-                    },
-                  )
-                  if (captured.added > 0) retrievalDirty = true
+                  try {
+                    const call = toolCalls.get(part.id)
+                    const captured = captureChunks(
+                      retrieval,
+                      {
+                        callId: part.id,
+                        tool: part.name,
+                        paths: getFilePaths(part.name, call?.input),
+                        text: originalText,
+                      },
+                      {
+                        maxChunks: options.retrievalMaxChunks,
+                        maxBytes: options.retrievalMaxBytes,
+                        charsPerToken: options.charsPerToken,
+                      },
+                    )
+                    if (captured.added > 0) retrievalDirty = true
+                  } catch (error) {
+                    logRetrievalFailure("capture", event.sessionID, error)
+                  }
                 }
               : undefined,
           })
@@ -456,6 +501,85 @@ export default Plugin.define({
           ledgerSize = ledger.rewrites.size
           protectedFrom = result.protectedFrom
           overBudget = result.overBudget
+          rewritesThisRequest =
+            truncated + deduplicated + nearDuplicated + reasoningTrimmed + recentCapped +
+            reshrunk + smallResultsTrimmed + inputsTrimmed + inputsStubbed
+          const injectionPressure = overBeforeCeiling || overBudget || rewritesThisRequest > 0
+
+          if (retrieval && options.retrievalMode === "shadow") {
+            try {
+              const query = buildQuery(event.messages, toolCalls, undefined, {
+                includeDependencyPaths: options.retrievalIncludeDependencyPaths,
+                metaFilter: options.retrievalMetaFilter,
+                extraStopwords: options.retrievalExtraStopwords,
+              })
+              const index = createIndex(retrieval.chunks)
+              const excludePaths = options.retrievalExcludeCurrentPaths
+                ? currentToolPaths(event.messages, toolCalls)
+                : []
+              const hits = search(
+                index,
+                query,
+                options.retrievalTopK,
+                options.retrievalMinScore,
+                undefined,
+                excludePaths,
+              )
+              retrievalReport = shadowResult(query, index, hits, excludePaths)
+            } catch (error) {
+              logRetrievalFailure("shadow", event.sessionID, error)
+            }
+          } else if (retrieval && options.retrievalMode === "inject") {
+            if (!injectionPressure) {
+              retrievalReport = skippedInjectionReport("no-pressure", retrieval.chunks.length)
+            } else {
+              try {
+                const query = buildQuery(event.messages, toolCalls, undefined, {
+                  includeDependencyPaths: options.retrievalIncludeDependencyPaths,
+                  metaFilter: options.retrievalMetaFilter,
+                  extraStopwords: options.retrievalExtraStopwords,
+                })
+                const excludePaths = options.retrievalExcludeCurrentPaths
+                  ? currentToolPaths(event.messages, toolCalls)
+                  : []
+                const plan = planInjection({
+                  state: retrieval,
+                  chunks: retrieval.chunks,
+                  query,
+                  topK: options.retrievalTopK,
+                  minScore: options.retrievalMinScore,
+                  excludePaths,
+                  messages: event.messages,
+                  maxInjectTokens: options.retrievalMaxInjectTokens,
+                  headroomTokens: Math.max(0, available - afterTokens),
+                  charsPerToken: options.charsPerToken,
+                  denseCharsPerToken: options.denseCharsPerToken,
+                })
+                if (plan.message && plan.selected.length > 0) {
+                  const changed = recordSeenChunks(
+                    retrieval,
+                    plan.selected.map((hit) => hit.chunk),
+                  )
+                  event.messages.push(plan.message)
+                  afterTokens += plan.report.injectedTokens
+                  overBudget = afterTokens > available
+                  if (changed) retrievalDirty = true
+                }
+                retrievalReport = plan.report
+              } catch (error) {
+                logRetrievalFailure("inject", event.sessionID, error)
+              }
+            }
+          }
+
+          if (retrieval && retrievalDirty) {
+            try {
+              retrievalStore.save(event.sessionID, retrieval)
+            } catch (error) {
+              logRetrievalFailure("save", event.sessionID, error)
+            }
+          }
+
           residual = breakdown(
             event.messages,
             protectedFrom,
@@ -485,29 +609,6 @@ export default Plugin.define({
             )
           }
 
-          if (retrieval && retrievalDirty) retrievalStore.save(event.sessionID, retrieval)
-
-          if (retrieval && options.retrievalMode === "shadow") {
-            const query = buildQuery(event.messages, toolCalls, undefined, {
-              includeDependencyPaths: options.retrievalIncludeDependencyPaths,
-              metaFilter: options.retrievalMetaFilter,
-              extraStopwords: options.retrievalExtraStopwords,
-            })
-            const index = createIndex(retrieval.chunks)
-            const excludePaths = options.retrievalExcludeCurrentPaths
-              ? currentToolPaths(event.messages, toolCalls)
-              : []
-            const hits = search(
-              index,
-              query,
-              options.retrievalTopK,
-              options.retrievalMinScore,
-              undefined,
-              excludePaths,
-            )
-            retrievalShadow = shadowResult(query, index, hits, excludePaths)
-          }
-
           if (
             result.truncated > 0 ||
             result.deduplicated > 0 ||
@@ -534,9 +635,7 @@ export default Plugin.define({
         const softExcessTokens = Math.max(0, totalTokens - effectiveSoftCeiling)
         const overSoftCeiling = softExcessTokens > 0
         const now = Date.now()
-        const overBeforeCeiling = beforeTokens > available
         const underPressure = overBudget || (softEnforced && overBeforeCeiling)
-        const toolOnlyTurns = trailingToolOnlyTurns(event.messages)
         const loopSuspected =
           options.autoCompactLoopAfterCalls > 0 &&
           options.autoCompactLoopToolTurns > 0 &&
@@ -549,17 +648,14 @@ export default Plugin.define({
         const controllerCeiling = softEnforced && ceilingKind === "soft" && watermark
           ? fixed + watermark.highWaterTokens
           : hardCeiling
-        const rewritesThisRequest =
-          truncated + deduplicated + nearDuplicated + reasoningTrimmed + recentCapped +
-          reshrunk + smallResultsTrimmed + inputsTrimmed + inputsStubbed
         const decision = stepCompactionController(controller, {
           totalTokens,
           ceiling: controllerCeiling,
-          messages: event.messages.length,
+          messages: requestMessageCount,
           now,
           pressure: underPressure,
           toolOnlyTurns,
-          repetitionRatio: recentToolRepetition(event.messages, toolCalls),
+          repetitionRatio,
           trimmed: rewritesThisRequest,
           afterCalls: options.autoCompactAfterCalls,
           loopAfterCalls: options.autoCompactLoopAfterCalls,
@@ -635,7 +731,7 @@ export default Plugin.define({
           ...(residual ? { residual } : {}),
           ...(diagnostics ? { diagnostics } : {}),
           ...(rot ? { rot } : {}),
-          ...(retrievalShadow ? { retrieval: retrievalShadow } : {}),
+          ...(retrievalReport ? { retrieval: retrievalReport } : {}),
           ...adaptiveDetails,
         }
 
@@ -649,6 +745,8 @@ export default Plugin.define({
           logger.info("tightened old tool results", details)
         } else if (reasoningTrimmed > 0 || recentCapped > 0 || inputsTrimmed > 0 || inputsStubbed > 0) {
           logger.info("tightened context", details)
+        } else if (retrievalReport?.mode === "inject" && retrievalReport.injectedTokens > 0) {
+          logger.info("injected retrieval evidence", details)
         } else {
           logger.debug("context budget checked", details)
         }
@@ -923,6 +1021,7 @@ export default Plugin.define({
       retrievalMinScore: options.retrievalMinScore,
       retrievalMaxChunks: options.retrievalMaxChunks,
       retrievalMaxBytes: options.retrievalMaxBytes,
+      retrievalMaxInjectTokens: options.retrievalMaxInjectTokens,
       retrievalExcludeCurrentPaths: options.retrievalExcludeCurrentPaths,
       retrievalIncludeDependencyPaths: options.retrievalIncludeDependencyPaths,
       retrievalMetaFilter: options.retrievalMetaFilter,

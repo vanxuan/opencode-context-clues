@@ -5,6 +5,8 @@ import type { RequestMessage, ToolCallInfo } from "./types.js"
 
 export const RETRIEVAL_VERSION = 1
 export const RETRIEVAL_KEY_PREFIX = `retrieval.v${RETRIEVAL_VERSION}`
+export const MAX_SEEN_CHUNK_IDS = 500
+export const MAX_SEEN_HASHES = 1_000
 
 const CHUNK_CHARS = 2_000
 const CHUNK_OVERLAP = 200
@@ -78,7 +80,7 @@ const MAX_TERM_WEIGHT = 6
  * wrappers and job ids, not the person's request, and must never become the
  * task anchor or contribute bag-of-words terms.
  */
-const INJECTED_TEXT = /^\s*(?:<(?:background|task|subagent|shell|command|system|environment|instructions)[a-z-]*(?:\s|>)|Instructions from:\s+\S|User requested that active blocking work be moved to the background\.)/i
+const INJECTED_TEXT = /^\s*(?:<(?:background|task|subagent|shell|command|system|environment|instructions|retrieval)[a-z-]*(?:\s|>)|Instructions from:\s+\S|User requested that active blocking work be moved to the background\.)/i
 
 const FILE_EXTENSIONS = [
   "ts", "tsx", "js", "jsx", "mjs", "cjs",
@@ -244,6 +246,10 @@ export interface RetrievalState {
   nextSequence: number
   firstCallId?: string
   messageCount: number
+  /** Chunk ids already injected in this store epoch. */
+  seenChunkIds: string[]
+  /** Content hashes of injected chunks, so identical text under a new id is not repeated. */
+  seenHashes: string[]
 }
 
 export interface RetrievalQuery {
@@ -520,6 +526,8 @@ export function createRetrievalState(
     chunks: [],
     nextSequence: 0,
     messageCount,
+    seenChunkIds: [],
+    seenHashes: [],
     ...(firstCallId !== undefined ? { firstCallId } : {}),
   }
 }
@@ -998,7 +1006,7 @@ export function search(
  * A term absent from every chunk contributes nothing and is omitted; when
  * nothing matches at all, fall back to the raw query terms for diagnosis.
  */
-function reportTerms(query: RetrievalQuery, index: RetrievalIndex, limit = 12): string[] {
+export function reportTerms(query: RetrievalQuery, index: RetrievalIndex, limit = 12): string[] {
   const total = index.chunks.length
   if (total === 0) return [...query.terms.keys()].slice(0, limit)
 

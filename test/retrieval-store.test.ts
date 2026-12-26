@@ -107,6 +107,52 @@ test("parseRetrieval rejects wrong versions and malformed entries", () => {
   assert.equal(parsed?.messageCount, 7)
 })
 
+test("serializeRetrieval and parseRetrieval round-trip seen ids and content hashes", () => {
+  const source = stateWithChunk("call-1", 3)
+  source.seenChunkIds = ["call-1:0", "call-2:1"]
+  source.seenHashes = ["a".repeat(64), "b".repeat(64)]
+
+  const parsed = parseRetrieval(serializeRetrieval(source))
+
+  assert.deepEqual(parsed?.seenChunkIds, ["call-1:0", "call-2:1"])
+  assert.deepEqual(parsed?.seenHashes, ["a".repeat(64), "b".repeat(64)])
+})
+
+test("parseRetrieval handles legacy and malformed seen state", () => {
+  const legacy = parseRetrieval({
+    version: 1,
+    nextSequence: 1,
+    messageCount: 3,
+    chunks: [{ id: "a:0", callId: "a", tool: "read", paths: [], text: "keep", tokens: 1, seq: 0 }],
+  })
+  assert.deepEqual(legacy?.seenChunkIds, [])
+  assert.deepEqual(legacy?.seenHashes, [])
+
+  const malformed = parseRetrieval({
+    version: 1,
+    nextSequence: 1,
+    messageCount: 3,
+    chunks: [],
+    seenChunkIds: "nope",
+    seenHashes: [1, "", "ok", "x".repeat(500), "ok"],
+  })
+  assert.deepEqual(malformed?.seenChunkIds, [])
+  assert.deepEqual(malformed?.seenHashes, ["ok"])
+
+  const bounded = parseRetrieval({
+    version: 1,
+    nextSequence: 1,
+    messageCount: 3,
+    chunks: [],
+    seenChunkIds: Array.from({ length: 800 }, (_, index) => `c:${index}`),
+    seenHashes: Array.from({ length: 1_500 }, (_, index) => `h${index}`),
+  })
+  assert.equal(bounded?.seenChunkIds.length, 500)
+  assert.equal(bounded?.seenChunkIds[0], "c:300")
+  assert.equal(bounded?.seenHashes.length, 1_000)
+  assert.equal(bounded?.seenHashes[0], "h500")
+})
+
 test("retrieval store saves, loads, and clears by session", async () => {
   const storage = memoryStorage()
   const store = createRetrievalStore(storage, silentLogger)
@@ -152,7 +198,12 @@ test("hydrateRetrieval loads once and reuses the in-memory state", async () => {
 test("hydrateRetrieval resets on prefix change or rewind", async () => {
   let cleared = 0
   const store = noopStore({
-    load: async () => stateWithChunk("old-call", 10),
+    load: async () => {
+      const state = stateWithChunk("old-call", 10)
+      state.seenChunkIds = ["old-call:0"]
+      state.seenHashes = ["c".repeat(64)]
+      return state
+    },
     clear: () => {
       cleared += 1
     },
@@ -161,11 +212,15 @@ test("hydrateRetrieval resets on prefix change or rewind", async () => {
   const byPrefix = new Map<string, RetrievalState>()
   const changed = await hydrateRetrieval(store, byPrefix, new Set(), "s1", [call("new-call")], 10, 100_000)
   assert.equal(changed.chunks.length, 0)
+  assert.deepEqual(changed.seenChunkIds, [])
+  assert.deepEqual(changed.seenHashes, [])
   assert.equal(cleared, 1)
 
   const byCount = new Map<string, RetrievalState>()
   const rewound = await hydrateRetrieval(store, byCount, new Set(), "s1", [call("old-call")], 10, 100_000)
   assert.equal(rewound.chunks.length, 0)
+  assert.deepEqual(rewound.seenChunkIds, [])
+  assert.deepEqual(rewound.seenHashes, [])
   assert.equal(cleared, 2)
 })
 

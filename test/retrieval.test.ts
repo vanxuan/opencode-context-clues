@@ -489,6 +489,28 @@ test("buildQuery skips host-injected Instructions-from files and background noti
   assert.ok(query.paths.includes("src/checkout.ts"))
 })
 
+test("buildQuery skips retrieval evidence messages as injected wrappers", () => {
+  const evidence = userMessage(
+    '<retrieval-evidence source="context-clues">\n'
+      + "Recovered excerpts from earlier tool output: leakedterm checkoutsecret\n"
+      + "</retrieval-evidence>",
+  )
+  const messages = [
+    userMessage("fix the payment gateway"),
+    evidence,
+    callMessage("call-1", "read", { path: "src/payment.ts" }),
+  ]
+
+  const query = buildQuery(messages, indexToolCalls(messages))
+
+  assert.equal(query.window.injected, 1)
+  for (const term of ["retrieval", "evidence", "recovered", "excerpts", "leakedterm", "checkoutsecret"]) {
+    assert.equal(query.terms.has(term), false, `unexpected evidence term ${term}`)
+  }
+  assert.equal(query.terms.has("payment"), true)
+  assert.ok(query.paths.includes("src/payment.ts"))
+})
+
 test("buildQuery folds Vietnamese diacritics and drops weak numbers", () => {
   const query = buildQuery(
     [userMessage('Thêm màu xanh cho điểm cộng và màu đỏ cho điểm trừ giống ACFC, xem 4.090.000,00 đ và PR 12, ticket SWA-647.')],

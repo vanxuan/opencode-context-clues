@@ -2,16 +2,18 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![node](https://img.shields.io/badge/node-%3E%3D20-informational)](package.json)
-[![tests](https://img.shields.io/badge/tests-232%20passing-brightgreen)](test)
+[![tests](https://img.shields.io/badge/tests-261%20passing-brightgreen)](test)
 
 A per-call context governor for [OpenCode 2](https://opencode.ai). It measures
 the outgoing model request and tightens old tool results, reasoning, and
 duplicate calls before every dispatch, so a long session does not keep
 resending stale, oversized output.
 
-This is the first layer of `context-clues`, not the full RAG yet. Retrieval,
-ephemeral evidence blocks, and durable session state are follow-up work; phase-1
-shadow retrieval is already available and logs what it would have injected.
+This is the first layer of `context-clues`, not the full RAG yet. Phase-1 shadow
+retrieval is available as before (default, observation-only), and phase-2
+ephemeral evidence injection is available as explicit opt-in
+(`retrievalMode: "inject"`). Durable objective/decision state remains follow-up
+work.
 
 ## Quick start
 
@@ -216,10 +218,11 @@ to 03:36 (actual prompt 209,175).
 | `dedupeTools` | `read`, `grep`, `glob`, `list` | Tool allowlist for deduplication; `[]` disables the pass. |
 | `protectedTools` | see below | Tool names or globs whose results are never rewritten. |
 | `protectedFilePatterns` | `[]` | File globs that protect the call which touched them. |
-| `retrievalMode` | `"shadow"` | `off` or `shadow`; defaults to `shadow`, which captures and ranks pruned output (when `mode: "enforce"` and `logLevel: "debug"`) but never injects it. |
+| `retrievalMode` | `"shadow"` | `off`, `shadow`, or `inject`. `shadow` (default) captures and ranks pruned output when `mode: "enforce"` and `logLevel: "debug"`, but never injects it. `inject` captures regardless of log level and appends a bounded evidence message only when the request is under budget pressure. `off` disables retrieval. |
 | `retrievalMaxChunks` | `300` | Cap on captured retrieval chunks per session; `0` disables capture. |
 | `retrievalMaxBytes` | `1000000` | Approximate byte cap on captured chunks per session. |
-| `retrievalTopK` | `4` | Hits reported by the shadow query. |
+| `retrievalMaxInjectTokens` | `800` | Maximum estimated tokens added by one injected evidence message, including its wrapper and message envelope. Injection also respects remaining budget headroom; `0` disables injection while keeping capture available. |
+| `retrievalTopK` | `4` | Maximum hits the retrieval query reports or selects. |
 | `retrievalMinScore` | `30` | BM25 floor for a hit; exact path matches bypass it unless the path belongs to the current tool call. |
 | `retrievalExcludeCurrentPaths` | `true` | Do not apply the exact-path bypass to paths in the current tool call; the current result is already in context. |
 | `retrievalIncludeDependencyPaths` | `false` | When false, paths with `node_modules`, `vendor`, `dist`, `.next`, and similar dependency/build segments are not active retrieval anchors; `true` restores them. |
@@ -504,11 +507,11 @@ so this keeps the log readable without hiding the episode. `logMaxBytes` rotates
 the JSONL file to `<path>.1` (one generation) at startup and every 500 appended
 lines.
 
-## Ephemeral retrieval (phase 1: shadow)
+## Ephemeral retrieval (shadow and opt-in injection)
 
-Truncation is lossy: once a result is replaced, the original text is gone from the request. Ephemeral retrieval is the counterweight: keep the full text in a side store, rank it against the current task, and — later, in phase 2 — re-inject only the matching pieces into one request.
+Truncation is lossy: once a result is replaced, the original text is gone from the request. Ephemeral retrieval is the counterweight: keep the full text in a side store, rank it against the current task, and re-inject only matching pieces into one request. The default mode remains **shadow** (observation only); phase-2 injection is explicit opt-in.
 
-Phase 1 ships the observation half only. Shadow capture happens inside the `enforce` pass, because it needs the exact moment a result would be replaced; keep `mode: "enforce"` (the default). With `retrievalMode: "shadow"` and `logLevel: "debug"` the plugin:
+Capture happens inside the `enforce` pass, because it needs the exact moment a result would be replaced; keep `mode: "enforce"` (the default). In `observe` mode nothing is captured or injected. With `retrievalMode: "shadow"` and `logLevel: "debug"` the plugin:
 
 1. captures the original text of a tool result when truncation replaces it,
 2. chunks it at line boundaries (~2,000 characters with a small overlap),
@@ -518,7 +521,40 @@ Phase 1 ships the observation half only. Shadow capture happens inside the `enfo
 6. ranks the chunks with BM25 plus a path-match boost, caps selection at two chunks per source call, and drops hits below the `retrievalMinScore` of `30` (exact path matches bypass it, unless the path belongs to the current tool call);
 7. logs the result at debug level.
 
-Nothing is injected and the outgoing request is unchanged. Capture itself is also debug-gated in phase 1, so `shadow` at info level costs nothing. Captured chunks live under `retrieval.v1.<sessionID>` in plugin storage, capped by `retrievalMaxChunks` and `retrievalMaxBytes`; the oldest chunks are evicted first.
+Nothing is injected and the outgoing request is unchanged. Capture itself is also debug-gated in shadow mode, so `shadow` at info level costs nothing. Captured chunks live under `retrieval.v1.<sessionID>` in plugin storage, capped by `retrievalMaxChunks` and `retrievalMaxBytes`; the oldest chunks are evicted first.
+
+### Opt-in injection (`retrievalMode: "inject"`)
+
+Set `retrievalMode: "inject"` to recover trimmed evidence. Keep `shadow` (the default) until you have validated query quality on your traffic.
+
+- **Capture is independent of the log level.** In enforce mode, `inject` captures replaced tool output whenever truncation runs, even at `logLevel: "error"` or `"info"`. Shadow's debug-gating is unchanged.
+- **Real budget pressure only.** Injection is evaluated only when the request entered above the effective ceiling/high-water mark, was still over budget after trimming, or had any trimming/replacement pass run on this request. A fitting request is never modified, so the cached prefix stays stable; a pressure request that trimmed down to low water has headroom for the evidence block.
+- **Bounded tail evidence message.** Injection appends one `role: "user"` text message starting with `<retrieval-evidence source="context-clues">` after the conversation. It carries up to `retrievalTopK` ranked hits as `[n] tool=... path=... id=...` plus the recovered chunk text; any `<retrieval-evidence` token inside chunk text is escaped so it cannot close the block. The query builder treats the block as a host-injected wrapper if it ever sees it again, so it cannot become a task anchor or query terms.
+- **No repeats, no duplicates.** Each session store records injected chunk ids and SHA-256 content hashes (normalized CRLF/trim, capped at 500 ids and 1,000 hashes, persisted beside the chunks and reset with them on compaction/rewind). Chunks already injected by id or content hash are skipped, so identical text captured under a new call id is not injected twice. Chunks whose text already appears in current message text or tool results are also skipped; image/file URIs and media payloads are not scanned.
+- **Token cap and budget safety.** Candidate hits are added in ranked order while the estimated cost of the whole evidence message (wrapper plus message envelope, using `charsPerToken`/`denseCharsPerToken`) stays within both `retrievalMaxInjectTokens` (default `800`; `0` disables injection while keeping capture) and the remaining message headroom (`available - afterTokens`). Oversized top hits are skipped in favor of smaller lower hits that fit; if none fit, nothing is appended. A structurally over-budget request has zero headroom and never gets injection. When evidence is appended, `afterTokens` and `totalTokens` include its estimated cost, so accounting and the over-budget/compaction signals remain accurate and the effective ceiling is never exceeded by injection.
+- **Fail-open.** Retrieval hydration, capture, shadow querying, injection, and durable save each catch and log `retrieval stage failed` at `warn` (with `stage`), and request trimming/logging/compaction continues. A context hook never throws because retrieval failed.
+- **Diagnostics.** Inject mode adds a `retrieval` block to the request line (visible at `info` when a rewrite or injection is logged, and on the `debug` line otherwise). Fields are `mode: "inject"`, `pressure`, `gated`, `terms`, `paths`, `excludedPaths`, `window`, `chunks`, `eligible`, `skippedSeen`, `skippedPresent`, `skippedCap`, `selected` (id/tool/paths/score/tokens), `injectedTokens`, and `reason` when nothing was injected (`no-pressure`, `disabled`, `no-headroom`, `gated`, `empty-store`, `filtered`, `no-hits`, `token-cap`). Reports never include chunk text.
+
+```json
+"retrieval": {
+  "mode": "inject",
+  "pressure": true,
+  "gated": false,
+  "terms": ["checkout", "discount"],
+  "paths": ["src/checkout.ts"],
+  "excludedPaths": [],
+  "window": { "scanned": 12, "considered": 4, "used": 4, "toolOnly": 8 },
+  "chunks": 12,
+  "eligible": 9,
+  "skippedSeen": 2,
+  "skippedPresent": 1,
+  "skippedCap": 1,
+  "selected": [
+    { "id": "call_abc:0", "tool": "read", "paths": ["src/checkout.ts"], "score": 8.42, "tokens": 480 }
+  ],
+  "injectedTokens": 531
+}
+```
 
 Paths are used for the fixed match boost, not as directory terms. Before tokenizing text, directory components are replaced with the basename, so an absolute worktree path cannot flood the query with `var`, `www`, `html`, the session id, or `web`/`src`; ratios (`50/50`), ports (`11434/api`), and URLs are dropped entirely, while prose pairs like `read/write` still tokenize. URLs are removed before path extraction as well, and bare `host:port/...` fragments are rejected, so `http://host.docker.internal:11434/api/generate` never becomes an active path or query terms (0.2.6). CamelCase is split only when the uppercase letter starts a new word, so a long uppercase digest or ID stays one token and the opaque-term filter drops it whole; splitting on every digit-to-uppercase boundary used to leave short hex fragments (`a3`, `a23`, `ac69`, `ae6081`) in the query. A path written without a leading slash but starting at a known root (`var/www/...`, `tmp/...`) is normalized back to an absolute path for the exact match, and `~/...` home-relative paths are expanded with the process home directory (0.2.7). Extensionless absolute paths are accepted only when their first segment is a conventional filesystem root (`var`, `home`, `opt`, `Users`, ...), so route-like prose such as `/account/return/12899` is not extracted as a file path (0.2.8). Line, column, and range suffixes (`file.ts:143-148`, `schema.graphqls:513+`) and trailing sentence punctuation (`/var/www/worktrees/session-....`, `ACFC/Magento/BFF.`) are stripped before validation and matching so they do not hide exact-path boosts (0.2.10). Bare DNS hostnames whose final label is a known TLD that is not a file extension (with an optional `:port`) are dropped before tokenizing, so an RDS endpoint cannot add `amazonaws`, `cluster`, `ap`, or `com` to the query; file-like dotted names such as `Next.js`, `order.test.ts`, `README.md`, and `Config.php` remain text (0.2.10). Class-method references (`Magento/Sales/Model/Order::_canReorder`) and git remote/branch refs (`origin/bug/SWA-634-payment-result-reload`, `origin/release/dryrun`) are rejected as paths and stay prose terms (0.2.11). Framework names that look like dotted files (`Next.js`, `Vue.js`, `Node.js`, ...) are prose, not paths (0.2.12). Extensionless relative paths need a code-like segment (uppercase, underscore, or dotfile) and are rejected when every segment is one letter, so slash-separated prose (`W/L/D`, `show/hide/re-init`, `helper/provider/page/config`, `sales/reorder/allow`) stays text while `ACFC/Magento/BFF` and `src/app/core.ts` remain active paths (0.2.12). A `container:/abs/path` reference strips the host prefix so it can exact-match captured `/abs/path` tool paths, and a bare `.` directory from a grep tool call is not an active path (0.2.12). Active paths are now collected task-anchor first and newest-message first before the eight-path cap, so stale paths from older window messages no longer crowd out the path the user just named (0.2.12). A query with no text terms but an active path still retrieves exact path matches, and an exact path match bypasses `retrievalMinScore` - except for paths in the newest tool-call message (`retrievalExcludeCurrentPaths`), because that result is already in context. Raster image, video, and audio paths (`png`, `jpg`, `webm`, `mp4`, ...) are never active query paths or terms, so temporary screenshot/recording artifacts under `/tmp/opencode` cannot crowd the eight-path budget (0.2.18). The store resets on the same signals as the ledger (first tool-call id changes, or the message count drops), so retrieval never reaches across a compaction boundary.
 
@@ -548,7 +584,7 @@ The debug line gains a `retrieval` block. `terms` lists the twelve query terms w
 
 `window` shows what the query builder saw: `scanned` is the request size, `considered` counts messages with text or a tool call, `used` is the sliced window plus the user-message anchor, `toolOnly` counts skipped result-only messages, and `injected` counts host-injected messages such as `<background-result ...>` and `role: "system"` notices that were skipped (0.2.19). `gated` is `true` when there were fewer than two substantive terms and no path; in that case nothing is ranked, even if the store has chunks. If `used` is 0 while the request is large, the recent history has no task signal and retrieval correctly stays quiet.
 
-Use it to judge query quality before trusting retrieval. A long run of `gated: true` is expected in sessions that mostly say "continue"; it means the gate is doing its job. If `selected` is empty or irrelevant while `gated` is false and `placeholderShare` is high, the query builder or score threshold needs work; if the hits look right, phase 2 can add the tail-injected evidence block and reserve-before-prune ordering.
+Use the shadow block to judge query quality before enabling injection. A long run of `gated: true` is expected in sessions that mostly say "continue"; it means the gate is doing its job. If `selected` is empty or irrelevant while `gated` is false and `placeholderShare` is high, the query builder or score threshold needs work; if the hits look right in shadow, try `retrievalMode: "inject"` on one project and watch `retrieval.selected`/`injectedTokens` at info level.
 
 ## Registration
 
@@ -606,7 +642,8 @@ MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
   messages can be large, set `keepRecentTokens` so the protected tail has a
   real ceiling; the pass then truncates the oldest results inside the window
   only when the older results were not enough.
-- The next layer injects ephemeral retrieval evidence at the tail of the
-  request once shadow ranking proves trustworthy, and keeps durable
-  objective/decision state in session instructions. Phase 1 already captures,
-  indexes, and ranks; it deliberately stops before injection.
+- Ephemeral retrieval evidence is injected at the tail of the request only in
+  opt-in `retrievalMode: "inject"` and only under budget pressure; shadow stays
+  the default until field validation. Durable objective/decision state in
+  session instructions remains follow-up work. Phase 1 captures, indexes, and
+  ranks; phase 2 adds the bounded, repeat-guarded evidence block.

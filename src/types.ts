@@ -4,8 +4,12 @@ export type LogLevel = "silent" | "error" | "info" | "debug"
 export type ContextMode = "enforce" | "observe"
 export type SoftCeilingMode = "advisory" | "enforce"
 
-/** Phase 1: `off` or `shadow` (capture, index, rank, but never inject). */
-export type RetrievalMode = "off" | "shadow"
+/**
+ * `off` disables retrieval. `shadow` captures and ranks pruned output at debug
+ * level without changing the request. `inject` explicitly opts in to appending
+ * a bounded evidence block when the request is under budget pressure.
+ */
+export type RetrievalMode = "off" | "shadow" | "inject"
 
 /**
  * When old reasoning may be replaced with a short marker. `last-resort` runs
@@ -163,13 +167,25 @@ export interface Options {
   readonly protectedTools: readonly string[]
   /** File globs that protect the call which read, wrote, or patched them. */
   readonly protectedFilePatterns: readonly string[]
-  /** Retrieval mode: off, or shadow (capture and rank without injecting). */
+  /**
+   * Retrieval mode: `off`, `shadow` (capture and rank without injecting; default
+   * and debug-gated like phase 1), or `inject` (capture regardless of log level
+   * and append a bounded evidence block under budget pressure). A fitting
+   * request is never modified.
+   */
   readonly retrievalMode: RetrievalMode
   /** Cap on stored retrieval chunks per session. */
   readonly retrievalMaxChunks: number
   /** Approximate byte cap on stored retrieval chunks per session. */
   readonly retrievalMaxBytes: number
-  /** Maximum hits the shadow query reports. */
+  /**
+   * Maximum estimated tokens added by one injected evidence message, including
+   * its wrapper and message envelope. Injection also respects the remaining
+   * budget headroom, so it never pushes the request over the effective ceiling.
+   * `0` disables injection while keeping capture available.
+   */
+  readonly retrievalMaxInjectTokens: number
+  /** Maximum hits the retrieval query reports or selects. */
   readonly retrievalTopK: number
   /** Minimum BM25 score a hit needs; exact path matches bypass it. */
   readonly retrievalMinScore: number

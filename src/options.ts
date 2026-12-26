@@ -54,6 +54,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   retrievalMode: "shadow",
   retrievalMaxChunks: 300,
   retrievalMaxBytes: 1_000_000,
+  retrievalMaxInjectTokens: 800,
   retrievalTopK: 4,
   retrievalMinScore: 30,
   retrievalExcludeCurrentPaths: true,
@@ -70,7 +71,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
 const LOG_LEVELS: readonly LogLevel[] = ["silent", "error", "info", "debug"]
 const MODES: readonly ContextMode[] = ["enforce", "observe"]
 const SOFT_CEILING_MODES: readonly SoftCeilingMode[] = ["advisory", "enforce"]
-const RETRIEVAL_MODES: readonly RetrievalMode[] = ["off", "shadow"]
+const RETRIEVAL_MODES: readonly RetrievalMode[] = ["off", "shadow", "inject"]
 const REASONING_TRIM_MODES: readonly ReasoningTrimMode[] = ["off", "last-resort"]
 
 function boolean(value: unknown, fallback: boolean): boolean {
@@ -284,6 +285,12 @@ export function parseOptions(raw: unknown): Options {
     retrievalMode: enumeration(input.retrievalMode, RETRIEVAL_MODES, DEFAULT_OPTIONS.retrievalMode),
     retrievalMaxChunks: integer(input.retrievalMaxChunks, DEFAULT_OPTIONS.retrievalMaxChunks, 0, 10_000),
     retrievalMaxBytes: integer(input.retrievalMaxBytes, DEFAULT_OPTIONS.retrievalMaxBytes, 0, 50_000_000),
+    retrievalMaxInjectTokens: integer(
+      input.retrievalMaxInjectTokens,
+      DEFAULT_OPTIONS.retrievalMaxInjectTokens,
+      0,
+      10_000,
+    ),
     retrievalTopK: integer(input.retrievalTopK, DEFAULT_OPTIONS.retrievalTopK, 1, 20),
     retrievalMinScore: decimal(input.retrievalMinScore, DEFAULT_OPTIONS.retrievalMinScore, 0, 100),
     retrievalExcludeCurrentPaths: boolean(

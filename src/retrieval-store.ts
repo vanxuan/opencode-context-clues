@@ -1,6 +1,8 @@
 import { firstToolCallId } from "./ledger.js"
 import {
   createRetrievalState,
+  MAX_SEEN_CHUNK_IDS,
+  MAX_SEEN_HASHES,
   RETRIEVAL_KEY_PREFIX,
   RETRIEVAL_VERSION,
   trimState,
@@ -16,6 +18,7 @@ const MAX_PATHS = 20
 const MAX_ID_CHARS = 300
 const MAX_TOOL_CHARS = 100
 const MAX_PATH_CHARS = 500
+const MAX_HASH_CHARS = 128
 
 interface PersistedChunk {
   readonly id: string
@@ -33,6 +36,8 @@ interface PersistedRetrieval {
   readonly firstCallId?: string
   readonly messageCount: number
   readonly chunks: readonly PersistedChunk[]
+  readonly seenChunkIds?: readonly string[]
+  readonly seenHashes?: readonly string[]
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -47,6 +52,21 @@ function stringValue(value: unknown, maxChars: number): string | undefined {
 function integerValue(value: unknown, min = 0): number | undefined {
   if (typeof value !== "number" || !Number.isInteger(value) || value < min) return undefined
   return value
+}
+
+/** Keep at most `maxItems` recent, unique, plausible strings from a persisted list. */
+function recentStrings(value: unknown, maxChars: number, maxItems: number): string[] {
+  if (!Array.isArray(value)) return []
+  const recent = value.length > maxItems ? value.slice(-maxItems) : value
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const item of recent) {
+    if (typeof item !== "string" || item.length === 0 || item.length > maxChars) continue
+    if (seen.has(item)) continue
+    seen.add(item)
+    result.push(item)
+  }
+  return result
 }
 
 export function retrievalKey(sessionID: string): string {
@@ -68,6 +88,8 @@ export function serializeRetrieval(state: RetrievalState): PersistedRetrieval {
       tokens: chunk.tokens,
       seq: chunk.seq,
     })),
+    ...(state.seenChunkIds.length > 0 ? { seenChunkIds: [...state.seenChunkIds] } : {}),
+    ...(state.seenHashes.length > 0 ? { seenHashes: [...state.seenHashes] } : {}),
   }
 }
 
@@ -103,11 +125,15 @@ export function parseRetrieval(value: unknown): RetrievalState | undefined {
   const nextSequence = integerValue(value.nextSequence)
     ?? chunks.reduce((max, chunk) => Math.max(max, chunk.seq + 1), 0)
   const firstCallId = stringValue(value.firstCallId, MAX_ID_CHARS)
+  const seenChunkIds = recentStrings(value.seenChunkIds, MAX_ID_CHARS, MAX_SEEN_CHUNK_IDS)
+  const seenHashes = recentStrings(value.seenHashes, MAX_HASH_CHARS, MAX_SEEN_HASHES)
 
   return {
     chunks,
     nextSequence,
     messageCount,
+    seenChunkIds,
+    seenHashes,
     ...(firstCallId !== undefined ? { firstCallId } : {}),
   }
 }
