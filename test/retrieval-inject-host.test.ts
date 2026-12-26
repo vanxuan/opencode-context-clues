@@ -100,7 +100,19 @@ async function setupHost(
     readLog,
     cleanup: async () => {
       await cleanupRegistration()
-      rmSync(canonical, { recursive: true, force: true })
+      // The file logger appends asynchronously and cleanupRegistration does
+      // not await its final line; let the append settle and retry transient
+      // ENOTEMPTY on busy CI filesystems (seen on Node 22 Linux).
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          rmSync(canonical, { recursive: true, force: true })
+          return
+        } catch (error) {
+          if (attempt >= 4) throw error
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+      }
     },
   }
 }
