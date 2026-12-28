@@ -56,12 +56,13 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   retrievalMaxBytes: 1_000_000,
   retrievalMaxInjectTokens: 800,
   retrievalTopK: 4,
-  retrievalMinScore: 30,
+  retrievalMinScore: 6,
   retrievalExcludeCurrentPaths: true,
   retrievalIncludeDependencyPaths: false,
   retrievalMetaFilter: true,
   retrievalExtraStopwords: [],
   charsPerToken: 4,
+  charsPerTokens: Object.freeze({}),
   denseCharsPerToken: 2.8,
   fallbackContextWindow: 0,
   logLevel: "error",
@@ -144,6 +145,20 @@ function positiveNumberMap(value: unknown, maxEntries: number): Readonly<Record<
   return Object.freeze(result)
 }
 
+/** Character-to-token ratios keyed by trimmed model name, bounded by entry count. */
+function ratioMap(value: unknown, maxEntries: number): Readonly<Record<string, number>> {
+  const result: Record<string, number> = {}
+  for (const [rawKey, rawValue] of Object.entries(record(value))) {
+    const key = rawKey.trim()
+    if (!key) continue
+    const parsed = decimal(rawValue, 0, 1, 20)
+    if (parsed === 0) continue
+    result[key] = parsed
+    if (Object.keys(result).length >= maxEntries) break
+  }
+  return Object.freeze(result)
+}
+
 /** Resolve the soft ceiling for a model, preferring the most specific key. */
 export function softCeilingFor(
   options: Pick<Options, "softCeiling" | "softCeilings">,
@@ -153,6 +168,17 @@ export function softCeilingFor(
   return options.softCeilings[modelID]
     ?? options.softCeilings[`${providerID}/${modelID}`]
     ?? options.softCeiling
+}
+
+/** Resolve the character-to-token ratio for a model, preferring the most specific key. */
+export function charsPerTokenFor(
+  options: Pick<Options, "charsPerToken" | "charsPerTokens">,
+  providerID: string,
+  modelID: string,
+): number {
+  return options.charsPerTokens[modelID]
+    ?? options.charsPerTokens[`${providerID}/${modelID}`]
+    ?? options.charsPerToken
 }
 
 /**
@@ -311,6 +337,7 @@ export function parseOptions(raw: unknown): Options {
       64,
     ),
     charsPerToken: decimal(input.charsPerToken, DEFAULT_OPTIONS.charsPerToken, 1, 20),
+    charsPerTokens: ratioMap(input.charsPerTokens, 100),
     denseCharsPerToken: denseRatio(input.denseCharsPerToken, DEFAULT_OPTIONS.denseCharsPerToken),
     fallbackContextWindow: integer(input.fallbackContextWindow, DEFAULT_OPTIONS.fallbackContextWindow, 0, 10_000_000),
     logLevel: enumeration(input.logLevel, LOG_LEVELS, DEFAULT_OPTIONS.logLevel),

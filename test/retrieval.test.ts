@@ -16,6 +16,7 @@ import {
   type RetrievalQuery,
 } from "../src/retrieval.js"
 import { indexToolCalls } from "../src/protect.js"
+import { DEFAULT_OPTIONS } from "../src/options.js"
 import type { RequestMessage } from "../src/types.js"
 
 function userMessage(text: string): RequestMessage {
@@ -138,6 +139,25 @@ test("search matches an exact path even when the query has no text terms", () =>
   assert.equal(hits.length, 1)
   assert.equal(hits[0]?.chunk.id, "one")
   assert.equal(hits[0]?.score, 4)
+})
+
+test("default retrievalMinScore keeps a relevant user-term hit that the old 30 floor dropped", () => {
+  const chunks: RetrievalChunk[] = []
+  for (let seq = 0; seq < 60; seq += 1) {
+    const text = seq === 7
+      ? "refund policy handler for orders"
+      : `module ${seq} handles generic account settings and profile fields`
+    chunks.push(chunk(`c-${seq}`, `src/module-${seq}.ts`, text, seq))
+  }
+  const index = createIndex(chunks)
+  const query = buildQuery([userMessage("refund policy")], new Map())
+  const defaultHits = search(index, query, 4, DEFAULT_OPTIONS.retrievalMinScore)
+  const oldHits = search(index, query, 4, 30)
+
+  assert.equal(DEFAULT_OPTIONS.retrievalMinScore, 6)
+  assert.equal(defaultHits[0]?.chunk.id, "c-7")
+  assert.ok((defaultHits[0]?.score ?? 0) > 6 && (defaultHits[0]?.score ?? 0) < 30)
+  assert.equal(oldHits.length, 0)
 })
 
 test("search can exclude the active tool-call paths from the exact-path bypass", () => {

@@ -206,6 +206,15 @@ export interface Options {
   /** Conservative character-to-token ratio for ordinary prose. */
   readonly charsPerToken: number
   /**
+   * Per-model overrides for `charsPerToken`, keyed by model id or
+   * `providerID/modelID`. An exact model id wins over the provider-qualified
+   * key, which wins over `charsPerToken`. Use this to compensate for a
+   * provider tokenizer that counts characters differently (the 2026-12-28
+   * Magento window estimated `opencode/big-pickle` 1.685x too high at 4 while
+   * `opencode-go/deepseek-v4.1-flash` matched at 0.965x).
+   */
+  readonly charsPerTokens: Readonly<Record<string, number>>
+  /**
    * Lower character-to-token ratio used for strings detected as dense JSON,
    * minified code, source maps, or punctuation-heavy tool output. Values at or
    * above `charsPerToken` have no effect; `0` disables density detection.

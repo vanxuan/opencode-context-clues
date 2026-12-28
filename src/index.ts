@@ -18,7 +18,7 @@ import {
 import { compositeLogger, consoleLogger, fileLogger, withContext } from "./logger.js"
 import type { SessionLedger } from "./ledger.js"
 import { createLedgerStore, hydrateLedger } from "./ledger-store.js"
-import { parseOptions, resolveCeiling } from "./options.js"
+import { charsPerTokenFor, parseOptions, resolveCeiling } from "./options.js"
 import { isLongEpisode, trackOverBudget, type OverEpisode } from "./episodes.js"
 import {
   autoCompactCooldownMs,
@@ -141,7 +141,7 @@ export {
   type RetrievalInjectionReason,
   type RetrievalSelectedChunk,
 } from "./retrieval-inject.js"
-export { DEFAULT_OPTIONS, parseOptions, resolveCeiling, softCeilingFor } from "./options.js"
+export { charsPerTokenFor, DEFAULT_OPTIONS, parseOptions, resolveCeiling, softCeilingFor } from "./options.js"
 export { trackOverBudget, type OverEpisode, type OverEpisodeUpdate } from "./episodes.js"
 export {
   getFilePaths,
@@ -323,10 +323,15 @@ export default Plugin.define({
           return
         }
 
+        const charsPerToken = charsPerTokenFor(
+          options,
+          event.model.providerID,
+          event.model.id,
+        )
         // Fixed system/tool definitions are ordinary code; density heuristics
         // inflated them by ~18% on 2026-12-22 Magento traffic.
-        const fixed = estimateSystem(event.system, options.charsPerToken)
-          + estimateTools(event.tools, options.charsPerToken)
+        const fixed = estimateSystem(event.system, charsPerToken)
+          + estimateTools(event.tools, charsPerToken)
         const baseAvailable = baseCeiling - fixed
         if (baseAvailable <= 0) {
           logger.warn("fixed system and tool definitions exceed the context ceiling", {
@@ -370,7 +375,7 @@ export default Plugin.define({
 
         const beforeTokens = estimateMessages(
           event.messages,
-          options.charsPerToken,
+          charsPerToken,
           options.denseCharsPerToken,
         )
         const toolCalls = indexToolCalls(event.messages)
@@ -443,7 +448,7 @@ export default Plugin.define({
             maxToolInputTokens: options.maxToolInputTokens,
             stubOldToolInputs: options.stubOldToolInputs,
             smallResultLastResort: options.smallResultLastResort,
-            charsPerToken: options.charsPerToken,
+            charsPerToken,
             denseCharsPerToken: options.denseCharsPerToken,
             truncateToolResults: options.truncateToolResults,
             deduplicate: options.deduplicate,
@@ -471,7 +476,7 @@ export default Plugin.define({
                       {
                         maxChunks: options.retrievalMaxChunks,
                         maxBytes: options.retrievalMaxBytes,
-                        charsPerToken: options.charsPerToken,
+                        charsPerToken,
                       },
                     )
                     if (captured.added > 0) retrievalDirty = true
@@ -538,7 +543,7 @@ export default Plugin.define({
                 messages: event.messages,
                 maxInjectTokens: options.retrievalMaxInjectTokens,
                 headroomTokens: Math.max(0, available - afterTokens),
-                charsPerToken: options.charsPerToken,
+                charsPerToken,
                 denseCharsPerToken: options.denseCharsPerToken,
               })
               if (pressure && plan.message && plan.selected.length > 0) {
@@ -586,7 +591,7 @@ export default Plugin.define({
                   messages: event.messages,
                   maxInjectTokens: options.retrievalMaxInjectTokens,
                   headroomTokens: Math.max(0, available - afterTokens),
-                  charsPerToken: options.charsPerToken,
+                  charsPerToken,
                   denseCharsPerToken: options.denseCharsPerToken,
                 })
                 if (plan.message && plan.selected.length > 0) {
@@ -617,7 +622,7 @@ export default Plugin.define({
           residual = breakdown(
             event.messages,
             protectedFrom,
-            options.charsPerToken,
+            charsPerToken,
             options.truncateToolResults ? ledger.rewrites : undefined,
             options.denseCharsPerToken,
           )
@@ -626,7 +631,7 @@ export default Plugin.define({
             diagnostics = diagnose(
               event.messages,
               protectedFrom,
-              options.charsPerToken,
+              charsPerToken,
               toolCalls,
               { tools: options.protectedTools, files: options.protectedFilePatterns },
               options.truncateToolResults ? ledger.rewrites : undefined,
@@ -635,7 +640,7 @@ export default Plugin.define({
             )
             rot = rotDiagnostics(
               event.messages,
-              options.charsPerToken,
+              charsPerToken,
               toolCalls,
               options.truncateToolResults ? ledger.rewrites : undefined,
               options.dedupeTools,
@@ -729,6 +734,7 @@ export default Plugin.define({
           sessionID: event.sessionID,
           providerID: event.model.providerID,
           modelID: event.model.id,
+          charsPerToken,
           input,
           ceiling,
           ceilingKind,
@@ -826,6 +832,7 @@ export default Plugin.define({
             sessionID: event.sessionID,
             providerID: event.model.providerID,
             modelID: event.model.id,
+            charsPerToken,
             input,
             ceiling,
             ceilingKind,
@@ -1020,6 +1027,7 @@ export default Plugin.define({
       softCeiling: options.softCeiling,
       softCeilings: options.softCeilings,
       charsPerToken: options.charsPerToken,
+      charsPerTokens: options.charsPerTokens,
       denseCharsPerToken: options.denseCharsPerToken,
       outputReserve: options.outputReserve,
       safetyTokens: options.safetyTokens,

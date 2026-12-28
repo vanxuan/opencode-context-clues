@@ -1,6 +1,12 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { DEFAULT_OPTIONS, parseOptions, resolveCeiling, softCeilingFor } from "../src/options.js"
+import {
+  charsPerTokenFor,
+  DEFAULT_OPTIONS,
+  parseOptions,
+  resolveCeiling,
+  softCeilingFor,
+} from "../src/options.js"
 
 test("parseOptions returns defaults for absent or malformed input", () => {
   assert.deepEqual(parseOptions(undefined), DEFAULT_OPTIONS)
@@ -51,6 +57,7 @@ test("parseOptions keeps valid values", () => {
     retrievalExtraStopwords: [],
     maxOutputTokens: 8_192,
     charsPerToken: 3.5,
+    charsPerTokens: { "big-pickle": 6.7, " opencode/kimi-k3 ": 5.5 },
     denseCharsPerToken: 2.8,
     fallbackContextWindow: 200_000,
     logLevel: "debug",
@@ -104,6 +111,7 @@ test("parseOptions keeps valid values", () => {
     retrievalExtraStopwords: [],
     maxOutputTokens: 8_192,
     charsPerToken: 3.5,
+    charsPerTokens: { "big-pickle": 6.7, "opencode/kimi-k3": 5.5 },
     denseCharsPerToken: 2.8,
     fallbackContextWindow: 200_000,
     logLevel: "debug",
@@ -144,6 +152,7 @@ test("parseOptions falls back field by field on invalid values", () => {
     retrievalExcludeCurrentPaths: "yes",
     maxOutputTokens: 0,
     charsPerToken: 0,
+    charsPerTokens: "nope",
     fallbackContextWindow: -1,
     logLevel: "verbose",
     logFile: 5,
@@ -182,6 +191,7 @@ test("parseOptions falls back field by field on invalid values", () => {
   assert.equal(parsed.retrievalExcludeCurrentPaths, DEFAULT_OPTIONS.retrievalExcludeCurrentPaths)
   assert.equal(parsed.maxOutputTokens, undefined)
   assert.equal(parsed.charsPerToken, DEFAULT_OPTIONS.charsPerToken)
+  assert.deepEqual(parsed.charsPerTokens, DEFAULT_OPTIONS.charsPerTokens)
   assert.equal(parsed.fallbackContextWindow, DEFAULT_OPTIONS.fallbackContextWindow)
   assert.equal(parsed.logLevel, DEFAULT_OPTIONS.logLevel)
   assert.equal(parsed.logFile, undefined)
@@ -207,6 +217,8 @@ test("parseOptions defaults retrieval to shadow", () => {
   assert.equal(parseOptions({ retrievalMode: "off" }).retrievalMode, "off")
   assert.equal(parseOptions({ retrievalMode: "inject" }).retrievalMode, "inject")
   assert.equal(parseOptions({ retrievalMode: "always" }).retrievalMode, "shadow")
+  assert.equal(DEFAULT_OPTIONS.retrievalMinScore, 6)
+  assert.equal(parseOptions({}).retrievalMinScore, 6)
   assert.equal(DEFAULT_OPTIONS.retrievalMaxInjectTokens, 800)
   assert.equal(parseOptions({}).retrievalMaxInjectTokens, 800)
   assert.equal(parseOptions({ retrievalMaxInjectTokens: 700 }).retrievalMaxInjectTokens, 700)
@@ -349,6 +361,33 @@ test("resolveCeiling subtracts softSafetyTokens only from the soft bound", () =>
   assert.equal(resolveCeiling(120_000, "opencode-go", "deepseek", options).ceiling, 95_424)
   assert.equal(resolveCeiling(50_000, "opencode-go", "deepseek", options).ceiling, 25_424)
   assert.equal(resolveCeiling(100_000, "opencode-go", "deepseek", { ...options, softSafetyTokens: 500_000 }).ceiling, 0)
+})
+
+test("charsPerTokens parses bounded ratios and charsPerTokenFor prefers the model id", () => {
+  const options = parseOptions({
+    charsPerToken: 4,
+    charsPerTokens: {
+      "deepseek-v4.1-flash": 5.2,
+      "opencode/big-pickle": 6.7,
+      " big-pickle ": 6.5,
+      "  ": 9,
+      zero: 0,
+      low: 0.5,
+      high: 20.1,
+      text: "5",
+    },
+  })
+
+  assert.deepEqual(options.charsPerTokens, {
+    "deepseek-v4.1-flash": 5.2,
+    "opencode/big-pickle": 6.7,
+    "big-pickle": 6.5,
+  })
+  // Exact model id wins even over a provider-qualified key for another provider.
+  assert.equal(charsPerTokenFor(options, "opencode", "big-pickle"), 6.5)
+  assert.equal(charsPerTokenFor(options, "other", "deepseek-v4.1-flash"), 5.2)
+  assert.equal(charsPerTokenFor(options, "opencode", "unknown"), 4)
+  assert.equal(charsPerTokenFor(parseOptions({ charsPerTokens: { "opencode/other": 5.5 } }), "opencode", "other"), 5.5)
 })
 
 test("softCeilingFor prefers the model id, then provider/model, then the global value", () => {

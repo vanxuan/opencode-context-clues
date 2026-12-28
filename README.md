@@ -84,7 +84,12 @@ high on prose- and tool-output-heavy sessions, so treat `softCeiling` as a
 target and size `safetyTokens` for the worst case. An optional
 `denseCharsPerToken` (default `2.8`, `0` disables) lowers the ratio for long
 JSON, source-map, minified-code, and punctuation-heavy tool output while leaving
-prose at `charsPerToken`. `softSafetyTokens` adds a safety margin to the soft
+prose at `charsPerToken`. When a provider tokenizer differs systematically,
+`charsPerTokens` overrides the ratio per model id or `provider/model` (exact
+model id wins): the 2026-12-28 Magento window measured `opencode/big-pickle` at
+1.685x estimate/actual while `opencode-go/deepseek-v4.1-flash` sat at 0.965x,
+so big-pickle was configured at `6.7` (4 x 1.685). The effective ratio is
+logged as `charsPerToken` on every request line. `softSafetyTokens` adds a safety margin to the soft
 ceiling itself; `outputReserve` and `safetyTokens` apply only to the hard
 ceiling. In the default `enforce` mode the soft ceiling is a hysteresis
 watermark, and a request that entered above the high-water mark counts as
@@ -223,13 +228,14 @@ to 03:36 (actual prompt 209,175).
 | `retrievalMaxBytes` | `1000000` | Approximate byte cap on captured chunks per session. |
 | `retrievalMaxInjectTokens` | `800` | Maximum estimated tokens added by one injected evidence message, including its wrapper and message envelope. Injection also respects remaining budget headroom; `0` disables injection while keeping capture available. Shadow mode applies the same wrapper cost, cap, headroom, seen/present filters, and pressure gate when reporting `wouldInjectTokens`. |
 | `retrievalTopK` | `4` | Maximum hits the retrieval query reports or selects. |
-| `retrievalMinScore` | `30` | BM25 floor for a hit; exact path matches bypass it unless the path belongs to the current tool call. |
+| `retrievalMinScore` | `6` | BM25 floor for a hit; exact path matches bypass it unless the path belongs to the current tool call. Calibrated against the real score scale: a weight-3 user term with idf 3-5 scores roughly 9-20, two common terms together about 8, while a single common term stays below 4 (the old `30` floor required most query terms to match at once and dropped most pressure hits). |
 | `retrievalExcludeCurrentPaths` | `true` | Do not apply the exact-path bypass to paths in the current tool call; the current result is already in context. |
 | `retrievalIncludeDependencyPaths` | `false` | When false, paths with `node_modules`, `vendor`, `dist`, `.next`, and similar dependency/build segments are not active retrieval anchors; `true` restores them. |
 | `retrievalMetaFilter` | `true` | Filter workflow/meta query terms (`jira`, `dryrun`, `ticket`, `implement`, `plan`, `release`, `branch`, `commit`, `ensure`, etc.) from retrieval terms only; paths and document tokens are unaffected. |
 | `retrievalExtraStopwords` | `[]` | Extra query-only stopwords folded like document tokens. |
 | `maxOutputTokens` | unset | Optional cap for `event.options.maxTokens`. |
 | `charsPerToken` | `4` | Conservative character-to-token ratio for prose. |
+| `charsPerTokens` | `{}` | Per-model overrides for `charsPerToken` keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `charsPerToken`. Ratios are bounded 1-20 like `charsPerToken`. |
 | `denseCharsPerToken` | `2.8` | Lower ratio for long dense JSON/source-map/minified tool output (only strings with a 600+ char unbroken run, 20%+ symbol ratio, and little whitespace); `0` disables density detection. |
 | `fallbackContextWindow` | `0` | Used when the model registry has no limit; `0` disables enforcement. |
 | `logLevel` | `"error"` | `silent`, `error`, `info`, or `debug`. `debug` adds a per-request `diagnostics` block. |
@@ -398,7 +404,7 @@ default.
 ## Debugging
 
 At setup the plugin logs one `enabled` line with the resolved options, including
-`charsPerToken`, the checkout directory, and the package `version` when
+`charsPerToken`, `charsPerTokens`, the checkout directory, and the package `version` when
 `package.json` is readable, so a log identifies the loaded build; cleanup logs a
 matching `disabled` line with the registration count and lifetime. Every line
 carries `pid`, `workspace`, `projectID`, and a per-setup `setupId`, so one shared
@@ -518,7 +524,7 @@ Capture happens inside the `enforce` pass, because it needs the exact moment a r
 3. builds a deterministic query from the last four contributing messages plus the most recent **substantive** user message as a task anchor (user text weighted highest, active file paths strongest; tool-result-only messages are skipped so parallel results cannot crowd out the call; host-injected `<background-result ...>` messages, compaction checkpoints (`keepID` metadata, `<conversation-checkpoint>` wrappers, or summary headings; 0.4.2), `Instructions from: <file>` instruction blocks, host `User requested that active blocking work be moved to the background.` notices, and `role: "system"` notices (date updates, project reference blocks) are skipped so shell job ids, command wrappers, summary prose, dependency AGENTS rules, and reference paths never become the anchor or query terms; continuation messages like "continue" or "please carry out the nex phase" are skipped; a user-role markdown command/skill template (H1 title, or role-style preamble/placeholders, plus at least two `##` sections and three or more list steps) is only a fallback anchor and contributes only its pre-`##` task preamble, so a stale `/web-feature-e2e-verification` template cannot replace the earlier real task prompt (0.2.18, broadened in 0.4.2), a user message left with fewer than two non-meta terms after the meta-stopword filter ("commit and push the changes") is not an anchor (0.2.23), and slash-separated generic area lists from summaries or command templates (`backend/admin/CLI`, `REST/GraphQL/mobile`, `DB/API/browser`, `Business-rule/region/SelectCart`, `API/CLI/queue/native`) are prose, not paths (compound segments are checked word by word; 0.2.25)),
 4. requires at least two substantive terms or an active path, so a continuation-only request retrieves nothing,
 5. counts each term once per message with a weight cap, so repetition cannot inflate the score, and drops opaque identifiers and credential-like tokens (long hex strings, mixed letter/digit hashes) while keeping pure numbers such as a ticket id of three or more digits that does not start with zero (`647`, `7000000743`; two-digit numbers and leading-zero price fragments like `090` are dropped). Credential assignments in prose (`password: ...`, `credentials (if needed): ...`, tokens/keys) and phone-shaped customer logins are redacted before term extraction, and an opaque alphanumeric run is not camelCase-split into a short mixed fragment (`y6fvktMhb5EADYU1oy0B` used to leak `y6fvkt`; pure alphabetic words like `orderItem2` -> `order` still contribute) (0.2.11). Latin diacritics, including Vietnamese `đ`/`Đ`, are folded before splitting so accented words stay whole (`trạng thái` -> `trang thai`, `giống` -> `giong`) and common Vietnamese function words are stopwords; injected instruction files and host background notices are excluded from the window (0.2.14); English contractions are folded before splitting so apostrophe fragments (`ll`, `ve`, `don`, `re`) never become query terms, and `role: "system"` notices are excluded from the query window (0.2.19),
-6. ranks the chunks with BM25 plus a path-match boost, caps selection at two chunks per source call, and drops hits below the `retrievalMinScore` of `30` (exact path matches bypass it, unless the path belongs to the current tool call);
+6. ranks the chunks with BM25 plus a path-match boost, caps selection at two chunks per source call, and drops hits below the `retrievalMinScore` of `6` (exact path matches bypass it, unless the path belongs to the current tool call). The previous floor of `30` was far above the actual BM25 scale (weight-3 user terms with idf 3-5 contribute roughly 9-20); lowering it to `6` keeps a single rare user-term match while still rejecting noise from a single common term, and the 2026-12-28 Magento pressure requests that selected nothing under `30` gain candidates (0.4.3);
 7. logs the result at debug level.
 
 Nothing is injected and the outgoing request is unchanged. Capture itself is also debug-gated in shadow mode, so `shadow` at info level costs nothing. Captured chunks live under `retrieval.v1.<sessionID>` in plugin storage, capped by `retrievalMaxChunks` and `retrievalMaxBytes`; the oldest chunks are evicted first. Shadow's `selected` and `wouldInjectTokens` mirror what inject mode would actually send: the pressure gate (`pressure`), seen/present filtering, the evidence wrapper and message envelope cost, `retrievalMaxInjectTokens`, and remaining headroom. A fitting request logs `pressure: false` and `wouldInjectTokens: 0` even when candidate hits are listed; simulated pressure injections record `shadowSeen*` in the retrieval store (separate from inject `seen*`) so repeated requests do not keep counting the same chunks, while switching to `inject` still starts with a clean seen set.

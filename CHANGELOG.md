@@ -4,6 +4,27 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.4.3 - 2026-12-28
+
+- **Per-model character-to-token ratio (`charsPerTokens`).** The 2026-12-28
+  Magento pair window measured `opencode/big-pickle` at 1.685x estimate/actual
+  over 65 requests while `opencode-go/deepseek-v4.1-flash` sat at 0.965x over
+  1,131. `charsPerTokens` maps model ids or `provider/model` keys to bounded
+  ratios (exact model id wins, then provider-qualified key, then
+  `charsPerToken`), and the effective ratio is applied everywhere in the
+  request path (fixed system/tools, messages, trimming, diagnostics, retrieval
+  evidence sizing) and logged as `charsPerToken` on request and over-budget
+  lines. Magento config sets `opencode/big-pickle` to `6.7`.
+- **Retrieval score floor recalibrated from 30 to 6.** BM25 scores on real
+  captured chunks run roughly 9-20 for one rare weight-3 user term and ~8 for
+  two common terms; a single common term stays below 4. The `30` floor
+  demanded most query terms at once, so host and Magento pressure requests with
+  realistic query terms selected zero chunks (9 of 21 Magento pressure calls
+  selected anything, the rest hovered at the threshold). `6` keeps a single
+  rare user-term match while still rejecting single-common-term noise; exact
+  path bypass is unchanged.
+- Validation: 273 tests passing, typecheck clean.
+
 ## 0.4.2 - 2026-12-28
 
 - **Compaction checkpoints no longer become retrieval anchors.** Host and
