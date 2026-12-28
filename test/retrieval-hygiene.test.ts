@@ -141,6 +141,92 @@ test("command instruction templates do not become stale retrieval anchors", () =
   assert.ok(query.terms.has("payment") || query.terms.has("guard"))
 })
 
+test("command templates without an H1 keep the task preamble and drop boilerplate paths", () => {
+  const template = [
+    "Act as a skeptical QA tester for web frontends and admin panels. Verify UI flows and business invariants in a real browser.",
+    "",
+    "Target & context: your job is to read the comment SWA-556, write test cases and then run it on environment dryrun.",
+    "",
+    "## Role & Boundaries",
+    "- **Impact-first**: Scope tests from routes/components/APIs and method/URL/status/body behavior.",
+    "- **Test plan**: read the plan at `.opencode/plans/<ticket>-impact-test-cases.md` and extract P0/P1/P2 cases.",
+    "- **Evidence required**: never mark a check PASS without live DOM/URL/history/storage/HTTP/console assertions during the run.",
+    "- **Output**: submit the closeout report with all affected checks.",
+    "",
+    "## Execution Protocol",
+    "1. Confirm the target server is reachable and active browser automation is available.",
+    "2. Reproduce the flow in desktop and mobile viewports and record assertions.",
+    "3. Re-run the verification checklist before submitting the closeout report.",
+  ].join("\n")
+  const messages: RequestMessage[] = [userMessage(template)]
+  const query = buildQuery(messages, indexToolCalls(messages))
+
+  assert.deepEqual(query.paths, [])
+  assert.ok(query.terms.has("skeptical") || query.terms.has("tester") || query.terms.has("dryrun"))
+  for (const boilerplate of ["boundaries", "impact", "assertions", "closeout", "protocol", "checkbox"]) {
+    assert.equal(query.terms.has(boilerplate), false, `unexpected template term: ${boilerplate}`)
+  }
+})
+
+test("compaction checkpoint messages do not become retrieval anchors or paths", () => {
+  const summary = [
+    "## Objective",
+    "- Summarize the fixes to /media/base64/tool-call, C:/Users/DoVanXuan, and tests/docs/CHANGELOG/version.",
+    "- Review the documentation for order payment redirect behavior and the checkout flow.",
+    "",
+    "## Requirements",
+    "- Keep the summary complete enough for later retrieval and tests across the session.",
+    "",
+    "## Work State",
+    "### Completed",
+    "- Updated the summary with enough context to explain the completed work and remaining checks.",
+    "- Recorded the payment redirect findings and validation notes for the next turn in the session.",
+  ].join("\n")
+  const checkpoint: RequestMessage = {
+    role: "user",
+    metadata: { keepID: "msg_previous" },
+    content: [{ type: "text", text: summary }],
+  }
+  const messages: RequestMessage[] = [
+    checkpoint,
+    callMessage("call-1", "read", { path: "src/retrieval.ts" }),
+  ]
+  const query = buildQuery(messages, indexToolCalls(messages))
+
+  assert.equal(query.window.injected, 1)
+  assert.deepEqual(query.paths, ["src/retrieval.ts"])
+  for (const noise of ["media", "base64", "tool-call", "dovanxuan", "changelog", "version", "requirements", "completed"]) {
+    assert.equal(query.terms.has(noise), false, `unexpected checkpoint term: ${noise}`)
+  }
+
+  // Heading fallback for older hosts that drop the compaction metadata.
+  const headingCheckpoint = userMessage(summary + "\n- " + "additional context ".repeat(20))
+  const headingMessages = [headingCheckpoint, callMessage("call-2", "read", { path: "src/retrieval.ts" })]
+  const headingQuery = buildQuery(headingMessages, indexToolCalls(headingMessages))
+  assert.equal(headingQuery.window.injected, 1)
+  assert.deepEqual(headingQuery.paths, ["src/retrieval.ts"])
+  assert.equal(headingQuery.terms.has("changelog"), false)
+
+  // Checkpoint wrappers are skipped too.
+  const wrapped = userMessage("<conversation-checkpoint>\nThe following is a summary of earlier work.\n</conversation-checkpoint>")
+  const wrappedMessages = [wrapped, callMessage("call-3", "read", { path: "src/retrieval.ts" })]
+  const wrappedQuery = buildQuery(wrappedMessages, indexToolCalls(wrappedMessages))
+  assert.equal(wrappedQuery.window.injected, 1)
+  assert.deepEqual(wrappedQuery.paths, ["src/retrieval.ts"])
+})
+
+test("assistant prose paths are not query anchors while tool-call paths remain", () => {
+  const messages: RequestMessage[] = [
+    userMessage("fix order payment redirect"),
+    assistantMessage("I reviewed web/BFF/Magento, media/base64/tool-call, and src/order/payment.ts before editing."),
+    callMessage("call-1", "read", { path: "src/order/payment.ts" }),
+  ]
+  const query = buildQuery(messages, indexToolCalls(messages))
+
+  assert.deepEqual(query.paths, ["src/order/payment.ts"])
+  assert.ok(query.terms.has("order") || query.terms.has("payment") || query.terms.has("redirect"))
+})
+
 test("buildQuery ignores temporary screenshot and media paths", () => {
   const messages = [
     userMessage(

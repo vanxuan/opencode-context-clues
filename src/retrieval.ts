@@ -80,7 +80,7 @@ const MAX_TERM_WEIGHT = 6
  * wrappers and job ids, not the person's request, and must never become the
  * task anchor or contribute bag-of-words terms.
  */
-const INJECTED_TEXT = /^\s*(?:<(?:background|task|subagent|shell|command|system|environment|instructions|retrieval)[a-z-]*(?:\s|>)|Instructions from:\s+\S|User requested that active blocking work be moved to the background\.)/i
+const INJECTED_TEXT = /^\s*(?:<(?:background|task|subagent|shell|command|system|environment|instructions|retrieval|conversation-checkpoint)[a-z-]*(?:\s|>)|Instructions from:\s+\S|User requested that active blocking work be moved to the background\.)/i
 
 const FILE_EXTENSIONS = [
   "ts", "tsx", "js", "jsx", "mjs", "cjs",
@@ -665,7 +665,32 @@ function messageText(message: RequestMessage): string {
     .join(" ")
 }
 
+/**
+ * Host compaction messages are replayed as a user-role message carrying the
+ * stored compaction metadata (`keepID`) or a checkpoint wrapper. They are a
+ * durable summary, not a typed prompt: extracting their paths or terms made
+ * documentation examples from a saved summary the permanent task anchor (host
+ * 0.4.1: `/media/base64/tool-call`, `C:/Users/DoVanXuan`, and
+ * `tests/docs/CHANGELOG/version` appeared in 76 requests after a checkpoint;
+ * Magento 0.4.1 carried summary prose lists like `P0/P1/P2` and
+ * `routes/components/APIs` for whole sessions). The heading fallback covers
+ * older hosts that drop metadata.
+ */
+function isCompactionCheckpoint(message: RequestMessage): boolean {
+  if (message.role !== "user") return false
+  const metadata = message.metadata
+  if (isRecord(metadata) && typeof metadata.keepID === "string" && metadata.keepID.length > 0) {
+    return true
+  }
+  const text = messageText(message).trimStart()
+  if (text.length < 300 || !text.startsWith("## Objective")) return false
+  const headings = text.match(/^##\s+\S+/gm)?.length ?? 0
+  if (headings < 3) return false
+  return /^##\s+(?:Requirements|Work State|Decisions|Completed|Active|Next Move|Constraints)\b/m.test(text)
+}
+
 function isInjectedMessage(message: RequestMessage): boolean {
+  if (isCompactionCheckpoint(message)) return true
   if (typeof message.content === "string") return INJECTED_TEXT.test(message.content)
   return partsOf(message.content).some(
     (part) => isRecord(part)
@@ -750,16 +775,30 @@ const MIN_INSTRUCTION_TEMPLATE_CHARS = 600
  * `buttons`, ...) to the BM25 query. Treat a template as a fallback anchor
  * only, so it stays usable when it carries the session's only prompt/arguments
  * but a real earlier task prompt wins over its stale boilerplate.
+ *
+ * Command templates may expand without a leading `# Title` (the QA template
+ * starts "Act as a skeptical QA tester..." and contains markdown placeholders
+ * such as `<ticket>`); accept those shapes too. Only the preamble before the
+ * first `##` heading is task-specific text (the substituted arguments); the
+ * rest is boilerplate whose prose paths must not become query anchors.
  */
+function instructionTemplateHead(text: string): string {
+  const match = /^##\s+\S/m.exec(text)
+  return match && match.index > 0 ? text.slice(0, match.index) : text
+}
+
 function isInstructionTemplate(message: RequestMessage): boolean {
   if (message.role !== "user") return false
   const text = messageText(message).trim()
   if (text.length < MIN_INSTRUCTION_TEMPLATE_CHARS) return false
-  if (!INSTRUCTION_TITLE.test(text)) return false
   const sections = text.match(INSTRUCTION_SECTION)?.length ?? 0
   if (sections < 2) return false
   const bullets = text.match(INSTRUCTION_BULLET)?.length ?? 0
-  return bullets >= 3
+  if (bullets < 3) return false
+  if (INSTRUCTION_TITLE.test(text)) return true
+  const placeholders = text.match(/<[^<>\n]{1,120}>/g)?.length ?? 0
+  if (placeholders >= 2) return true
+  return /^(?:Act as|You are|Your (?:task|role|job) is)\b/i.test(text)
 }
 
 function isSubstantiveUserMessage(
@@ -897,10 +936,18 @@ export function buildQuery(
     ? [anchor, ...used.filter((message) => message !== anchor).reverse()]
     : [...used].reverse()
   for (const message of pathMessages) {
+    const assistant = message.role === "assistant"
+    const template = isInstructionTemplate(message)
     for (const part of partsOf(message.content)) {
       if (!isRecord(part)) continue
       if (part.type === "text" && typeof part.text === "string") {
-        for (const path of extractPaths(redactCredentials(part.text))) addPath(path)
+        // Assistant prose mentions paths while explaining or summarizing
+        // work; actual touched paths are already present as tool-call parts.
+        // Extracting prose paths made documentation/class-name phrases such as
+        // `web/BFF/Magento` or `-impact-test-cases.md` query anchors.
+        if (assistant) continue
+        const text = redactCredentials(part.text)
+        for (const path of extractPaths(template ? instructionTemplateHead(text) : text)) addPath(path)
         continue
       }
       if (part.type === "tool-call") {
@@ -915,10 +962,11 @@ export function buildQuery(
   for (const message of used) {
     const user = message.role === "user"
     const weight = user ? (anchorStale && message === anchor ? 1 : 3) : 1
+    const template = isInstructionTemplate(message)
     for (const part of partsOf(message.content)) {
       if (!isRecord(part) || part.type !== "text" || typeof part.text !== "string") continue
       const text = redactCredentials(part.text)
-      addText(stripTextPaths(text), weight)
+      addText(stripTextPaths(template ? instructionTemplateHead(text) : text), weight)
     }
   }
 

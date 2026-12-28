@@ -4,6 +4,32 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.4.2 - 2026-12-28
+
+- **Compaction checkpoints no longer become retrieval anchors.** Host and
+  `magento` 0.4.1 logs showed a replayed compaction summary as a user-role
+  message; its documentation prose and paths (`/media/base64/tool-call`,
+  `C:/Users/DoVanXuan`, `tests/docs/CHANGELOG/version`, and Magento summary
+  lists such as `P0/P1/P2`, `routes/components/APIs`,
+  `method/URL/status/body`, `-impact-test-cases.md`) occupied query anchors and
+  the eight-path budget for dozens of later requests. Messages carrying
+  compaction metadata (`keepID`), the `<conversation-checkpoint>` wrapper, or
+  the conservative `## Objective` summary-heading shape are now skipped like
+  other host-injected wrappers.
+- **Command templates without an H1 are recognized.** The Magento
+  `/web-feature-e2e-verification` QA template starts with `Act as a skeptical QA
+  tester...` and has no H1, so `isInstructionTemplate` missed it and extracted
+  boilerplate paths/terms from all five sections. A template is now recognized
+  by role-style preamble or markdown placeholders alongside its headings and
+  list steps; only the task preamble before the first `##` heading contributes
+  paths and BM25 terms, keeping the substituted ticket/arguments while dropping
+  body boilerplate.
+- **Assistant prose paths are not query anchors.** Assistant explanations
+  mention slash-like prose (`web/BFF/Magento`, `DOM/URL/history/storage`) that
+  is not an actual touched file. Paths now come from tool-call inputs and
+  non-assistant text; assistant text still contributes terms.
+- Validation: 271 tests passing, typecheck clean.
+
 ## 0.4.1 - 2026-12-26
 
 - **Query path hygiene from the 0.4.0 host window.** Host logs showed noisy
