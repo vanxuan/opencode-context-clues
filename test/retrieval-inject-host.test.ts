@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import { estimateMessages } from "../src/index.js"
+import { DEFAULT_OPTIONS, estimateMessages, estimateSystem, estimateTools } from "../src/index.js"
 import plugin from "../src/index.js"
 import type { PluginStorage, RequestMessage, SessionContextEvent } from "../src/types.js"
 
@@ -270,7 +270,11 @@ test("inject mode captures and injects matching pruned output under pressure wit
   const selected = retrieval.selected as { id: string; tool: string }[]
   assert.deepEqual(selected.map((entry) => entry.id), ["call_1:0"])
   assert.equal(selected[0]?.tool, "shell")
-  assert.equal(requestLine.afterTokens, estimateMessages(event.messages, 4, 2.8))
+  assert.equal(
+    requestLine.afterTokens,
+    estimateMessages(event.messages, DEFAULT_OPTIONS.charsPerToken, DEFAULT_OPTIONS.denseCharsPerToken),
+  )
+  assert.equal(requestLine.fixedCharsPerToken, DEFAULT_OPTIONS.fixedCharsPerToken)
   assert.equal(requestLine.totalTokens, (requestLine.fixed as number) + (requestLine.afterTokens as number))
   assert.ok((requestLine.totalTokens as number) <= (requestLine.ceiling as number))
   assert.equal(JSON.stringify(retrieval).includes("MID-CHUNK-MARKER"), false)
@@ -794,4 +798,85 @@ test("retrieval failures are caught and never block the request", async (t) => {
   )
   assert.ok(lines.some((line) => line.level === "warn" && line.message === "failed to persist retrieval store"))
   assert.equal(lines.some((line) => line.message === "context budget hook failed"), false)
+})
+
+test("fixed system and tool definitions use fixedCharsPerToken", async (t) => {
+  const { host, readLog, cleanup } = await setupHost(
+    injectOptions({
+      logLevel: "debug",
+      retrievalMode: "off",
+      softCeiling: 150_000,
+      outputReserve: 0,
+      safetyTokens: 0,
+    }),
+  )
+  t.after(cleanup)
+
+  const event: SessionContextEvent = {
+    sessionID: "ses_fixed_ratio",
+    agent: "build",
+    model: { providerID: "prov", id: "model-a" },
+    system: [{ type: "text", text: "s".repeat(1_100) }],
+    messages: [userMessage("hello")],
+    tools: { demo: { description: "t".repeat(1_100), input: { type: "object" } } },
+    options: {},
+  }
+  await host.contextHook(event)
+
+  const lines = await waitForLog(readLog, (entries) =>
+    entries.some((line) => line.sessionID === "ses_fixed_ratio" && line.recordType === "request"),
+  )
+  const line = lines.find((entry) => entry.sessionID === "ses_fixed_ratio" && entry.recordType === "request")
+  assert.ok(line)
+  assert.equal(line.charsPerToken, DEFAULT_OPTIONS.charsPerToken)
+  assert.equal(line.fixedCharsPerToken, DEFAULT_OPTIONS.fixedCharsPerToken)
+  assert.equal(
+    line.fixed,
+    estimateSystem(event.system, DEFAULT_OPTIONS.fixedCharsPerToken)
+      + estimateTools(event.tools, DEFAULT_OPTIONS.fixedCharsPerToken),
+  )
+  assert.notEqual(
+    line.fixed,
+    estimateSystem(event.system, DEFAULT_OPTIONS.charsPerToken)
+      + estimateTools(event.tools, DEFAULT_OPTIONS.charsPerToken),
+  )
+})
+
+test("fixedCharsPerToken zero inherits the effective model ratio", async (t) => {
+  const { host, readLog, cleanup } = await setupHost(
+    injectOptions({
+      logLevel: "debug",
+      retrievalMode: "off",
+      softCeiling: 150_000,
+      outputReserve: 0,
+      safetyTokens: 0,
+      charsPerToken: 4,
+      fixedCharsPerToken: 0,
+      charsPerTokens: { "prov/model-a": 4.8 },
+    }),
+  )
+  t.after(cleanup)
+
+  const event: SessionContextEvent = {
+    sessionID: "ses_inherit_ratio",
+    agent: "build",
+    model: { providerID: "prov", id: "model-a" },
+    system: [{ type: "text", text: "s".repeat(1_100) }],
+    messages: [userMessage("hello")],
+    tools: { demo: { description: "t".repeat(1_100), input: { type: "object" } } },
+    options: {},
+  }
+  await host.contextHook(event)
+
+  const lines = await waitForLog(readLog, (entries) =>
+    entries.some((line) => line.sessionID === "ses_inherit_ratio" && line.recordType === "request"),
+  )
+  const line = lines.find((entry) => entry.sessionID === "ses_inherit_ratio" && entry.recordType === "request")
+  assert.ok(line)
+  assert.equal(line.charsPerToken, 4.8)
+  assert.equal(line.fixedCharsPerToken, 4.8)
+  assert.equal(
+    line.fixed,
+    estimateSystem(event.system, 4.8) + estimateTools(event.tools, 4.8),
+  )
 })

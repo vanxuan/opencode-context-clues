@@ -4,6 +4,28 @@ Versions 0.1.0-0.1.7 predate this repository, so they have no tagged history
 here. Entries below cover what is verifiable from the source and the field
 notes; 0.1.8 is the first commit.
 
+## 0.4.4 - 2026-12-30
+
+- **Separate fixed-definition ratio (`fixedCharsPerToken`) and recalibrated
+  message ratio.** The 2026-12-30 host pair window (276 matched requests,
+  weighted estimate/actual 0.970 at `charsPerToken` 4) showed a consistent
+  composition bias: short sessions overestimated (0-50 message band 1.162x)
+  while long sessions underestimated (150-300 band 0.944x). Fixed system/tool
+  definitions are dense JSON schemas and tokenize about 1.5x more efficiently
+  per character than messages, so estimating both at one prose ratio
+  overcounted fixed cost and undercounted message growth. `fixedCharsPerToken`
+  (default `5.5`, `0` inherits the effective model ratio) now estimates
+  system/tool definitions separately; message `charsPerToken` defaults to
+  `3.65` for prose and tool output, while `charsPerTokens` still overrides the
+  per-model message ratio (Magento/host `opencode/big-pickle` at 5.4 stays
+  effectively unchanged because its fixed ratio is 5.5). On the same window
+  the split estimates a weighted 0.995 ratio with bands 1.027/0.990/0.995 and
+  33 estimated over-soft requests against 32 actual, versus 14 estimated at
+  4/4. Request lines log both effective `charsPerToken` and
+  `fixedCharsPerToken`; `enabled` logs the configured fixed ratio.
+- Validation: 275 tests passing, typecheck clean; new host tests cover fixed
+  estimation and `fixedCharsPerToken: 0` inheritance.
+
 ## 0.4.3 - 2026-12-28
 
 - **Per-model character-to-token ratio (`charsPerTokens`).** The 2026-12-28

@@ -3,6 +3,7 @@ import { test } from "node:test"
 import {
   charsPerTokenFor,
   DEFAULT_OPTIONS,
+  fixedCharsPerTokenFor,
   parseOptions,
   resolveCeiling,
   softCeilingFor,
@@ -57,6 +58,7 @@ test("parseOptions keeps valid values", () => {
     retrievalExtraStopwords: [],
     maxOutputTokens: 8_192,
     charsPerToken: 3.5,
+    fixedCharsPerToken: 5.2,
     charsPerTokens: { "big-pickle": 6.7, " opencode/kimi-k3 ": 5.5 },
     denseCharsPerToken: 2.8,
     fallbackContextWindow: 200_000,
@@ -111,6 +113,7 @@ test("parseOptions keeps valid values", () => {
     retrievalExtraStopwords: [],
     maxOutputTokens: 8_192,
     charsPerToken: 3.5,
+    fixedCharsPerToken: 5.2,
     charsPerTokens: { "big-pickle": 6.7, "opencode/kimi-k3": 5.5 },
     denseCharsPerToken: 2.8,
     fallbackContextWindow: 200_000,
@@ -152,6 +155,7 @@ test("parseOptions falls back field by field on invalid values", () => {
     retrievalExcludeCurrentPaths: "yes",
     maxOutputTokens: 0,
     charsPerToken: 0,
+    fixedCharsPerToken: 0.5,
     charsPerTokens: "nope",
     fallbackContextWindow: -1,
     logLevel: "verbose",
@@ -191,6 +195,7 @@ test("parseOptions falls back field by field on invalid values", () => {
   assert.equal(parsed.retrievalExcludeCurrentPaths, DEFAULT_OPTIONS.retrievalExcludeCurrentPaths)
   assert.equal(parsed.maxOutputTokens, undefined)
   assert.equal(parsed.charsPerToken, DEFAULT_OPTIONS.charsPerToken)
+  assert.equal(parsed.fixedCharsPerToken, DEFAULT_OPTIONS.fixedCharsPerToken)
   assert.deepEqual(parsed.charsPerTokens, DEFAULT_OPTIONS.charsPerTokens)
   assert.equal(parsed.fallbackContextWindow, DEFAULT_OPTIONS.fallbackContextWindow)
   assert.equal(parsed.logLevel, DEFAULT_OPTIONS.logLevel)
@@ -289,6 +294,10 @@ test("parseOptions accepts every mode and bounds numeric fields", () => {
   assert.equal(parseOptions({ keepRecentTokens: 2_000_001 }).keepRecentTokens, DEFAULT_OPTIONS.keepRecentTokens)
   assert.equal(parseOptions({ charsPerToken: 20 }).charsPerToken, 20)
   assert.equal(parseOptions({ charsPerToken: 20.1 }).charsPerToken, DEFAULT_OPTIONS.charsPerToken)
+  assert.equal(parseOptions({ fixedCharsPerToken: 0 }).fixedCharsPerToken, 0)
+  assert.equal(parseOptions({ fixedCharsPerToken: 20 }).fixedCharsPerToken, 20)
+  assert.equal(parseOptions({ fixedCharsPerToken: 20.1 }).fixedCharsPerToken, DEFAULT_OPTIONS.fixedCharsPerToken)
+  assert.equal(parseOptions({ fixedCharsPerToken: -1 }).fixedCharsPerToken, DEFAULT_OPTIONS.fixedCharsPerToken)
   assert.equal(parseOptions({ retrievalMaxChunks: 0 }).retrievalMaxChunks, 0)
   assert.equal(parseOptions({ retrievalMaxChunks: 10_001 }).retrievalMaxChunks, DEFAULT_OPTIONS.retrievalMaxChunks)
   assert.equal(parseOptions({ retrievalMaxBytes: 0 }).retrievalMaxBytes, 0)
@@ -388,6 +397,16 @@ test("charsPerTokens parses bounded ratios and charsPerTokenFor prefers the mode
   assert.equal(charsPerTokenFor(options, "other", "deepseek-v4.1-flash"), 5.2)
   assert.equal(charsPerTokenFor(options, "opencode", "unknown"), 4)
   assert.equal(charsPerTokenFor(parseOptions({ charsPerTokens: { "opencode/other": 5.5 } }), "opencode", "other"), 5.5)
+  assert.equal(DEFAULT_OPTIONS.charsPerToken, 3.65)
+  assert.equal(DEFAULT_OPTIONS.fixedCharsPerToken, 5.5)
+  assert.equal(fixedCharsPerTokenFor(options, "opencode", "unknown"), 5.5)
+  const inherited = parseOptions({
+    charsPerToken: 4,
+    fixedCharsPerToken: 0,
+    charsPerTokens: { "opencode/big-pickle": 6.7 },
+  })
+  assert.equal(fixedCharsPerTokenFor(inherited, "opencode", "big-pickle"), 6.7)
+  assert.equal(fixedCharsPerTokenFor(inherited, "other", "model"), 4)
 })
 
 test("softCeilingFor prefers the model id, then provider/model, then the global value", () => {

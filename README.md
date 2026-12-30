@@ -2,7 +2,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![node](https://img.shields.io/badge/node-%3E%3D20-informational)](package.json)
-[![tests](https://img.shields.io/badge/tests-268%20passing-brightgreen)](test)
+[![tests](https://img.shields.io/badge/tests-275%20passing-brightgreen)](test)
 
 A per-call context governor for [OpenCode 2](https://opencode.ai). It measures
 the outgoing model request and tightens old tool results, reasoning, and
@@ -78,18 +78,27 @@ call/result pairing stays valid. It does not remove messages. If the remaining
 context is structurally over budget, it logs one line per episode; compact the
 session at the next task boundary.
 
-`charsPerToken` is a single ratio, while real tokenizers vary by content. Field
-traces at the same setting have run about 10% low on dense code and about 25%
+Real tokenizers vary by content, so `context-clues` uses two ratios. Messages
+(prose and tool output) use `charsPerToken` (default `3.65`); fixed system and
+tool definitions are dense JSON schemas and tokenize more efficiently, so they
+use `fixedCharsPerToken` (default `5.5`; `0` inherits the effective model
+ratio). The 2026-12-30 host pair window (276 matched requests) showed why: one
+ratio of 4 overestimated short sessions (0-50 message band 1.162x) and
+underestimated long ones (150-300 band 0.944x), weighted 0.970 overall. With
+the split, the same window measured a weighted 0.995 ratio with bands
+1.027/0.990/0.995 and 33 estimated over-soft requests against 32 actual. Field
+traces at one ratio have still run about 10% low on dense code and about 25%
 high on prose- and tool-output-heavy sessions, so treat `softCeiling` as a
 target and size `safetyTokens` for the worst case. An optional
-`denseCharsPerToken` (default `2.8`, `0` disables) lowers the ratio for long
-JSON, source-map, minified-code, and punctuation-heavy tool output while leaving
-prose at `charsPerToken`. When a provider tokenizer differs systematically,
-`charsPerTokens` overrides the ratio per model id or `provider/model` (exact
-model id wins): the 2026-12-28 Magento window measured `opencode/big-pickle` at
-1.685x estimate/actual while `opencode-go/deepseek-v4.1-flash` sat at 0.965x,
-so big-pickle was configured at `6.7` (4 x 1.685). The effective ratio is
-logged as `charsPerToken` on every request line. `softSafetyTokens` adds a safety margin to the soft
+`denseCharsPerToken` (default `2.8`, `0` disables) lowers the message ratio for
+long JSON, source-map, minified-code, and punctuation-heavy tool output while
+leaving prose at `charsPerToken`. When a provider tokenizer differs
+systematically, `charsPerTokens` overrides the message ratio per model id or
+`provider/model` (exact model id wins): the 2026-12-28 Magento window measured
+`opencode/big-pickle` at 1.685x estimate/actual while
+`opencode-go/deepseek-v4.1-flash` sat at 0.965x, so big-pickle was configured
+at `6.7` (4 x 1.685). Both effective ratios are logged as `charsPerToken` and
+`fixedCharsPerToken` on every request line. `softSafetyTokens` adds a safety margin to the soft
 ceiling itself; `outputReserve` and `safetyTokens` apply only to the hard
 ceiling. In the default `enforce` mode the soft ceiling is a hysteresis
 watermark, and a request that entered above the high-water mark counts as
@@ -102,8 +111,9 @@ auto-compaction only react to `ceiling`/`overBudget`, which use the hard
 limit; advisory mode never compacts for soft-ceiling pressure alone. The
 debug line carries
 `fixed`, `messages`, `systemParts`, and `toolCount` to show which side drifted;
-lower `charsPerToken` for code-heavy projects, raise it when a session is
-trimmed well below the provider's reported prompt.
+lower `charsPerToken` for code-heavy projects, lower or raise
+`fixedCharsPerToken` when the fixed estimate drifts, and raise `charsPerToken`
+when a session is trimmed well below the provider's reported prompt.
 
 ### Enforce-mode algorithms
 
@@ -234,8 +244,9 @@ to 03:36 (actual prompt 209,175).
 | `retrievalMetaFilter` | `true` | Filter workflow/meta query terms (`jira`, `dryrun`, `ticket`, `implement`, `plan`, `release`, `branch`, `commit`, `ensure`, etc.) from retrieval terms only; paths and document tokens are unaffected. |
 | `retrievalExtraStopwords` | `[]` | Extra query-only stopwords folded like document tokens. |
 | `maxOutputTokens` | unset | Optional cap for `event.options.maxTokens`. |
-| `charsPerToken` | `4` | Conservative character-to-token ratio for prose. |
-| `charsPerTokens` | `{}` | Per-model overrides for `charsPerToken` keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `charsPerToken`. Ratios are bounded 1-20 like `charsPerToken`. |
+| `charsPerToken` | `3.65` | Character-to-token ratio for messages (prose and tool output). |
+| `fixedCharsPerToken` | `5.5` | Character-to-token ratio for fixed system and tool definitions (dense JSON schemas). `0` inherits the effective model ratio from `charsPerToken`/`charsPerTokens`. Ratios are bounded 1-20. |
+| `charsPerTokens` | `{}` | Per-model overrides for the message ratio `charsPerToken`, keyed by model id or `provider/model`; an exact model id wins, then the provider-qualified key, then `charsPerToken`. Ratios are bounded 1-20 like `charsPerToken`. |
 | `denseCharsPerToken` | `2.8` | Lower ratio for long dense JSON/source-map/minified tool output (only strings with a 600+ char unbroken run, 20%+ symbol ratio, and little whitespace); `0` disables density detection. |
 | `fallbackContextWindow` | `0` | Used when the model registry has no limit; `0` disables enforcement. |
 | `logLevel` | `"error"` | `silent`, `error`, `info`, or `debug`. `debug` adds a per-request `diagnostics` block. |
@@ -404,7 +415,7 @@ default.
 ## Debugging
 
 At setup the plugin logs one `enabled` line with the resolved options, including
-`charsPerToken`, `charsPerTokens`, the checkout directory, and the package `version` when
+`charsPerToken`, `fixedCharsPerToken`, `charsPerTokens`, the checkout directory, and the package `version` when
 `package.json` is readable, so a log identifies the loaded build; cleanup logs a
 matching `disabled` line with the registration count and lifetime. Every line
 carries `pid`, `workspace`, `projectID`, and a per-setup `setupId`, so one shared

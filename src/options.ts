@@ -61,7 +61,8 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
   retrievalIncludeDependencyPaths: false,
   retrievalMetaFilter: true,
   retrievalExtraStopwords: [],
-  charsPerToken: 4,
+  charsPerToken: 3.65,
+  fixedCharsPerToken: 5.5,
   charsPerTokens: Object.freeze({}),
   denseCharsPerToken: 2.8,
   fallbackContextWindow: 0,
@@ -131,6 +132,13 @@ function denseRatio(value: unknown, fallback: number): number {
   return value >= 1 && value <= 20 ? value : fallback
 }
 
+/** Fixed-definition ratio: zero inherits the effective model ratio. */
+function fixedRatio(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback
+  if (value === 0) return 0
+  return value >= 1 && value <= 20 ? value : fallback
+}
+
 /** Positive integer values keyed by trimmed name, bounded by entry count. */
 function positiveNumberMap(value: unknown, maxEntries: number): Readonly<Record<string, number>> {
   const result: Record<string, number> = {}
@@ -179,6 +187,17 @@ export function charsPerTokenFor(
   return options.charsPerTokens[modelID]
     ?? options.charsPerTokens[`${providerID}/${modelID}`]
     ?? options.charsPerToken
+}
+
+/** Resolve the fixed system/tool ratio; `0` inherits the effective model ratio. */
+export function fixedCharsPerTokenFor(
+  options: Pick<Options, "charsPerToken" | "charsPerTokens" | "fixedCharsPerToken">,
+  providerID: string,
+  modelID: string,
+): number {
+  return options.fixedCharsPerToken > 0
+    ? options.fixedCharsPerToken
+    : charsPerTokenFor(options, providerID, modelID)
 }
 
 /**
@@ -337,6 +356,10 @@ export function parseOptions(raw: unknown): Options {
       64,
     ),
     charsPerToken: decimal(input.charsPerToken, DEFAULT_OPTIONS.charsPerToken, 1, 20),
+    fixedCharsPerToken: fixedRatio(
+      input.fixedCharsPerToken,
+      DEFAULT_OPTIONS.fixedCharsPerToken,
+    ),
     charsPerTokens: ratioMap(input.charsPerTokens, 100),
     denseCharsPerToken: denseRatio(input.denseCharsPerToken, DEFAULT_OPTIONS.denseCharsPerToken),
     fallbackContextWindow: integer(input.fallbackContextWindow, DEFAULT_OPTIONS.fallbackContextWindow, 0, 10_000_000),

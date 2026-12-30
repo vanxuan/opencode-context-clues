@@ -203,8 +203,15 @@ export interface Options {
   readonly retrievalExtraStopwords: readonly string[]
   /** Optional cap for `event.options.maxTokens`. */
   readonly maxOutputTokens?: number
-  /** Conservative character-to-token ratio for ordinary prose. */
+  /** Character-to-token ratio for messages (prose/tool output); default 3.65. */
   readonly charsPerToken: number
+  /**
+   * Character-to-token ratio for fixed system and tool definitions, which are
+   * dense JSON schemas and tokenize more efficiently than messages. Default
+   * `5.5`; `0` inherits the effective model ratio from `charsPerToken` /
+   * `charsPerTokens`.
+   */
+  readonly fixedCharsPerToken: number
   /**
    * Per-model overrides for `charsPerToken`, keyed by model id or
    * `providerID/modelID`. An exact model id wins over the provider-qualified

@@ -18,7 +18,7 @@ import {
 import { compositeLogger, consoleLogger, fileLogger, withContext } from "./logger.js"
 import type { SessionLedger } from "./ledger.js"
 import { createLedgerStore, hydrateLedger } from "./ledger-store.js"
-import { charsPerTokenFor, parseOptions, resolveCeiling } from "./options.js"
+import { charsPerTokenFor, fixedCharsPerTokenFor, parseOptions, resolveCeiling } from "./options.js"
 import { isLongEpisode, trackOverBudget, type OverEpisode } from "./episodes.js"
 import {
   autoCompactCooldownMs,
@@ -141,7 +141,14 @@ export {
   type RetrievalInjectionReason,
   type RetrievalSelectedChunk,
 } from "./retrieval-inject.js"
-export { charsPerTokenFor, DEFAULT_OPTIONS, parseOptions, resolveCeiling, softCeilingFor } from "./options.js"
+export {
+  charsPerTokenFor,
+  DEFAULT_OPTIONS,
+  fixedCharsPerTokenFor,
+  parseOptions,
+  resolveCeiling,
+  softCeilingFor,
+} from "./options.js"
 export { trackOverBudget, type OverEpisode, type OverEpisodeUpdate } from "./episodes.js"
 export {
   getFilePaths,
@@ -328,10 +335,16 @@ export default Plugin.define({
           event.model.providerID,
           event.model.id,
         )
-        // Fixed system/tool definitions are ordinary code; density heuristics
-        // inflated them by ~18% on 2026-12-22 Magento traffic.
-        const fixed = estimateSystem(event.system, charsPerToken)
-          + estimateTools(event.tools, charsPerToken)
+        const fixedCharsPerToken = fixedCharsPerTokenFor(
+          options,
+          event.model.providerID,
+          event.model.id,
+        )
+        // Fixed system/tool definitions are dense JSON schemas and use a
+        // separate ratio from messages; the 2026-12-30 host window showed
+        // fixed estimated ~1.5x high at 4 while messages estimated ~10% low.
+        const fixed = estimateSystem(event.system, fixedCharsPerToken)
+          + estimateTools(event.tools, fixedCharsPerToken)
         const baseAvailable = baseCeiling - fixed
         if (baseAvailable <= 0) {
           logger.warn("fixed system and tool definitions exceed the context ceiling", {
@@ -735,6 +748,7 @@ export default Plugin.define({
           providerID: event.model.providerID,
           modelID: event.model.id,
           charsPerToken,
+          fixedCharsPerToken,
           input,
           ceiling,
           ceilingKind,
@@ -1027,6 +1041,7 @@ export default Plugin.define({
       softCeiling: options.softCeiling,
       softCeilings: options.softCeilings,
       charsPerToken: options.charsPerToken,
+      fixedCharsPerToken: options.fixedCharsPerToken,
       charsPerTokens: options.charsPerTokens,
       denseCharsPerToken: options.denseCharsPerToken,
       outputReserve: options.outputReserve,
